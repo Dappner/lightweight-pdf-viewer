@@ -1,15 +1,13 @@
 //! ⌘, settings: the app's memory use, and the choices in the config file. Each change is
 //! applied and saved as it is made.
 
-use eframe::egui::{
-    Align, Align2, Button, Color32, ComboBox, Context, CornerRadius, Frame, Id, Layout, Margin, Modal, RichText,
-    Stroke, Ui, vec2,
-};
+use eframe::egui::{Align, Button, ComboBox, Context, Id, Layout, RichText, Ui};
 
 use crate::app::Command;
 use crate::config::Config;
 use crate::memory::{self, Memory, Usage};
 use crate::theme::Palette;
+use crate::widgets;
 
 const WIDTH: f32 = 420.0;
 const TOP: f32 = 80.0;
@@ -52,17 +50,8 @@ impl Settings {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(SAMPLE_SECONDS));
 
         let width = WIDTH.min(ctx.content_rect().width() - 32.0);
-        let area = Modal::default_area(Id::new("settings")).anchor(Align2::CENTER_TOP, vec2(0.0, TOP));
-        let frame = Frame::new()
-            .fill(palette.content)
-            .stroke(Stroke::new(1.0_f32, palette.separator))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(16));
-        let modal = Modal::new(Id::new("settings"))
-            .area(area)
-            .frame(frame)
-            .backdrop_color(Color32::from_black_alpha(60))
-            .show(ctx, |ui| self.contents(ui, width, palette, status));
+        let modal =
+            widgets::modal(ctx, Id::new("settings"), TOP, 16, palette, |ui| self.contents(ui, width, palette, status));
         if modal.should_close() {
             return Some(Outcome::Dismiss);
         }

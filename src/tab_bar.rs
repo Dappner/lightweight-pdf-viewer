@@ -21,6 +21,7 @@ use crate::renderer::DocId;
 use crate::sidebar::Mode as SidebarMode;
 use crate::tab::Tab;
 use crate::theme::Palette;
+use crate::widgets;
 
 pub const HEIGHT: f32 = 30.0;
 /// Room for the traffic-light window buttons.
@@ -287,13 +288,8 @@ pub fn show(
 
     let plus_center = pos2((area.left() - scroll + total).min(area.right()) + PLUS_WIDTH / 2.0, area.center().y);
     let plus = Rect::from_center_size(plus_center, vec2(24.0, 24.0));
-    let plus_response =
-        ui.interact(plus, ui.id().with("open"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let (plus_response, stroke) = widgets::icon_button_at(ui, plus, ui.id().with("open"), false, palette);
     let painter = ui.painter();
-    if plus_response.hovered() {
-        painter.rect_filled(plus, CornerRadius::same(6), palette.hover);
-    }
-    let stroke = Stroke::new(1.4_f32, palette.text_weak);
     painter.line_segment([plus_center - vec2(5.0, 0.0), plus_center + vec2(5.0, 0.0)], stroke);
     painter.line_segment([plus_center - vec2(0.0, 5.0), plus_center + vec2(0.0, 5.0)], stroke);
     if plus_response.clicked() {
@@ -375,14 +371,11 @@ fn paint_detached(ui: &Ui, tab: &Tab, pointer: Pos2, tab_width: f32, palette: &P
 
 /// A sidebar icon with a chevron, like Preview's, that opens the view options.
 fn view_button(ui: &mut Ui, rect: Rect, menu: &ViewMenu, palette: &Palette) -> Option<Command> {
-    let response =
-        ui.interact(rect, ui.id().with("view_menu"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-    let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response));
-    let painter = ui.painter();
-    if response.hovered() || open {
-        painter.rect_filled(rect, CornerRadius::same(6), palette.hover);
+    let (response, stroke) = widgets::icon_button_at(ui, rect, ui.id().with("view_menu"), false, palette);
+    if Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response)) && !response.hovered() {
+        widgets::shade_open(ui, rect, palette);
     }
-    let stroke = Stroke::new(1.3_f32, palette.text_weak);
+    let painter = ui.painter();
     let icon = Rect::from_center_size(rect.center() - vec2(5.0, 0.0), vec2(15.0, 12.0));
     painter.rect_stroke(icon, CornerRadius::same(2), stroke, eframe::egui::StrokeKind::Inside);
     painter.line_segment([pos2(icon.left() + 5.0, icon.top()), pos2(icon.left() + 5.0, icon.bottom())], stroke);
@@ -415,16 +408,10 @@ fn view_button(ui: &mut Ui, rect: Rect, menu: &ViewMenu, palette: &Palette) -> O
 
 /// A pen that shows or hides the annotate bar, shaded while it's showing.
 fn annotate_button(ui: &mut Ui, rect: Rect, on: bool, palette: &Palette) -> bool {
-    let response = ui
-        .interact(rect, ui.id().with("annotate"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(if on { "Hide Annotate Bar (⌘⇧A)" } else { "Annotate (⌘⇧A)" });
+    let (response, stroke) = widgets::icon_button_at(ui, rect, ui.id().with("annotate"), on, palette);
+    let response = response.on_hover_text(if on { "Hide Annotate Bar (⌘⇧A)" } else { "Annotate (⌘⇧A)" });
     let painter = ui.painter();
-    if on || response.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(6), if on { palette.separator } else { palette.hover });
-    }
     // A pen slanting up to the right, its tip at the bottom left.
-    let stroke = Stroke::new(1.3_f32, if on { palette.text } else { palette.text_weak });
     let c = rect.center();
     let (tip, base, end) = (c + vec2(-5.5, 5.5), c + vec2(-3.0, 3.0), c + vec2(4.5, -4.5));
     let side = vec2(1.6, 1.6);
@@ -442,17 +429,11 @@ fn annotate_button(ui: &mut Ui, rect: Rect, on: bool, palette: &Palette) -> bool
 
 /// Rotates left, as Preview's toolbar button does; with ⌥ held, right.
 fn rotate_button(ui: &mut Ui, rect: Rect, palette: &Palette) -> Option<Command> {
-    let response = ui
-        .interact(rect, ui.id().with("rotate"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Rotate Left (⌘L), ⌥-click to Rotate Right (⌘R)");
+    let (response, stroke) = widgets::icon_button_at(ui, rect, ui.id().with("rotate"), false, palette);
+    let response = response.on_hover_text("Rotate Left (⌘L), ⌥-click to Rotate Right (⌘R)");
     let painter = ui.painter();
-    if response.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(6), palette.hover);
-    }
     // A counterclockwise arrow: an arc from the top round the right to the left, with its
     // head at the top pointing left.
-    let stroke = Stroke::new(1.3_f32, palette.text_weak);
     let (center, radius) = (rect.center() + vec2(0.0, 0.5), 5.5);
     let at = |degrees: f32| {
         let a = degrees.to_radians();

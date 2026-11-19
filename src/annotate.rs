@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::text_boxes;
 use crate::theme::Palette;
+use crate::widgets;
 
 pub const HEIGHT: f32 = 32.0;
 /// Preview's highlight colours.
@@ -111,15 +112,9 @@ pub fn show(ui: &mut Ui, tool: Tool, style: &Style, palette: &Palette) -> Option
 /// A tool's icon button, shaded while it's the tool in use: an arrow pointer for selecting,
 /// a highlighter over a stroke of `highlight` for highlighting.
 fn tool_button(ui: &mut Ui, tool: Tool, chosen: bool, highlight: [u8; 3], palette: &Palette) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(28.0, 22.0), Sense::click());
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let (response, stroke) = widgets::icon_button(ui, vec2(28.0, 22.0), chosen, palette);
     let painter = ui.painter();
-    if chosen || response.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(5), if chosen { palette.separator } else { palette.hover });
-    }
-    let color = if chosen { palette.text } else { palette.text_weak };
-    let stroke = Stroke::new(1.3_f32, color);
-    let c = rect.center();
+    let c = response.rect.center();
     match tool {
         Tool::Select => {
             let arrow = [(-3.5, -7.0), (-3.5, 5.0), (-0.5, 2.2), (1.8, 7.0), (3.6, 6.2), (1.3, 1.5), (5.0, 1.5)];

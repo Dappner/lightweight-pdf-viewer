@@ -2,12 +2,13 @@
 //! count, previous and next buttons, and a close button.
 
 use eframe::egui::{
-    Align2, Context, CornerRadius, FontId, Frame, Id, Key, Label, Margin, Modifiers, Order, Rect, RichText, Sense,
-    Stroke, TextEdit, Ui, pos2, text::CCursor, text::CCursorRange, vec2,
+    Align2, Context, FontId, Id, Key, Label, Margin, Modifiers, Order, Rect, RichText, TextEdit, Ui, pos2,
+    text::CCursor, text::CCursorRange, vec2,
 };
 
 use crate::search::Search;
 use crate::theme::Palette;
+use crate::widgets;
 
 const INSET: f32 = 10.0;
 const FIELD_WIDTH: f32 = 180.0;
@@ -46,11 +47,7 @@ pub fn show(ctx: &Context, serial: u64, top: f32, search: &mut Search, palette: 
             }
         });
     }
-    let frame = Frame::new()
-        .fill(palette.content)
-        .stroke(Stroke::new(1.0_f32, palette.separator))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(8, 4));
+    let frame = widgets::panel_frame(palette, 8, Margin::symmetric(8, 4));
     eframe::egui::Area::new(Id::new(("find-bar", serial)))
         .order(Order::Foreground)
         .anchor(Align2::RIGHT_TOP, vec2(-INSET, top + INSET))
@@ -102,13 +99,9 @@ enum Icon {
 }
 
 fn icon_button(ui: &mut Ui, palette: &Palette, icon: Icon) -> eframe::egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(BUTTON, BUTTON), Sense::click());
+    let (response, stroke) = widgets::icon_button(ui, vec2(BUTTON, BUTTON), false, palette);
     let painter = ui.painter();
-    if response.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(5), palette.hover);
-    }
-    let stroke = Stroke::new(1.4_f32, palette.text);
-    let c = rect.center();
+    let c = response.rect.center();
     let lines: &[[(f32, f32); 2]] = match icon {
         Icon::Up => &[[(-4.0, 2.0), (0.0, -2.0)], [(0.0, -2.0), (4.0, 2.0)]],
         Icon::Down => &[[(-4.0, -2.0), (0.0, 2.0)], [(0.0, 2.0), (4.0, -2.0)]],

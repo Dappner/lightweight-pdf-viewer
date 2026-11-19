@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui::{
-    Align2, Color32, Context, CornerRadius, FontId, Frame, Galley, Id, Key, Margin, Modal, Modifiers, RichText, Sense,
-    Stroke, TextEdit, Ui, pos2, text::LayoutJob, vec2,
+    Align2, Color32, Context, CornerRadius, FontId, Galley, Id, Key, Margin, Modifiers, RichText, Sense, TextEdit, Ui,
+    pos2, text::LayoutJob, vec2,
 };
 
 use crate::theme::Palette;
+use crate::widgets;
 
 /// Identifies the modal and its area to egui.
 const ID: &str = "quick_open";
@@ -47,17 +48,7 @@ impl QuickOpen {
 
     pub fn show(&mut self, ctx: &Context, palette: &Palette) -> Option<Outcome> {
         let width = WIDTH.min(ctx.content_rect().width() - 32.0);
-        let area = Modal::default_area(Id::new(ID)).anchor(Align2::CENTER_TOP, vec2(0.0, TOP));
-        let frame = Frame::new()
-            .fill(palette.content)
-            .stroke(Stroke::new(1.0_f32, palette.separator))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(8));
-        let modal = Modal::new(Id::new(ID))
-            .area(area)
-            .frame(frame)
-            .backdrop_color(Color32::from_black_alpha(60))
-            .show(ctx, |ui| self.contents(ui, width, palette));
+        let modal = widgets::modal(ctx, Id::new(ID), TOP, 8, palette, |ui| self.contents(ui, width, palette));
         if modal.should_close() {
             return Some(Outcome::Dismiss);
         }
