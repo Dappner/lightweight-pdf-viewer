@@ -523,7 +523,8 @@ impl Window {
             }
             Target::Url(url) => {
                 if ["http://", "https://", "mailto:"].iter().any(|scheme| url.starts_with(scheme)) {
-                    let _ = std::process::Command::new("open").arg(&url).spawn();
+                    let opener = if cfg!(target_os = "linux") { "xdg-open" } else { "open" };
+                    let _ = std::process::Command::new(opener).arg(&url).spawn();
                 }
             }
         }
@@ -963,7 +964,12 @@ impl Window {
             Some(Action::Revert(i)) => self.revert(i),
             Some(Action::Reveal(i)) => {
                 if let Some(tab) = self.tabs.get(i) {
+                    #[cfg(target_os = "macos")]
                     let _ = std::process::Command::new("open").arg("-R").arg(&tab.path).spawn();
+                    #[cfg(target_os = "linux")]
+                    if let Some(folder) = tab.path.parent() {
+                        let _ = std::process::Command::new("xdg-open").arg(folder).spawn();
+                    }
                 }
             }
             Some(Action::Move { from, to }) => self.move_tab(ctx, shared, from, to),
@@ -1035,7 +1041,12 @@ impl Window {
             .show(ctx, |ui| {
                 self.visible_ready = false;
                 let Some(tab) = self.tabs.get_mut(self.active) else {
-                    empty_state(ui, &palette, "Drop a PDF or image here, or press ⌘O");
+                    let hint = if cfg!(target_os = "linux") {
+                        "Drop a PDF here, or press Ctrl+O"
+                    } else {
+                        "Drop a PDF or image here, or press ⌘O"
+                    };
+                    empty_state(ui, &palette, hint);
                     return (None, None);
                 };
                 match &tab.doc {

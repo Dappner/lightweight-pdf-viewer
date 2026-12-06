@@ -1,6 +1,6 @@
 # Lightweight PDF
 
-A small, fast PDF viewer for macOS, with tabs.
+A tabbed PDF viewer for macOS and Linux.
 
 Open as many PDFs as you like. Tabs you aren't looking at use almost no memory or CPU.
 
@@ -14,10 +14,12 @@ Most PDF apps are heavy. This one does one thing: shows PDFs, quickly and cheapl
 - **Idle tabs cost almost nothing.** When you switch away from a tab, it keeps a small compressed snapshot of what was on screen and closes the document. Switching back shows the snapshot straight away while the pages redraw.
 - **Visible windows stay readable.** Every window keeps its current rendered pages, including when another app has focus.
 - **Light on memory.** Rendered pages share one fixed GPU budget across all tabs, and only the pages near the screen are rendered. Pages you have scrolled past are let go instead of piling up, so memory stays flat however long you read.
-- **Light on CPU.** Nothing redraws unless something changes. Pages are drawn with macOS's built-in PDF engine, the same one Preview uses.
-- **Native.** Real macOS menu bar, Finder "Open With", drag and drop.
+- **Light on CPU.** Nothing redraws unless something changes. On macOS, pages are drawn with the same built-in PDF engine that Preview uses. On Linux, Poppler renders the visible page regions.
+- **Desktop integration.** Drag and drop PDFs on either platform. On macOS you can also use the native menu bar and Finder’s “Open With”.
 
 ## Install
+
+### macOS
 
 You need [Rust](https://rustup.rs) and the Xcode Command Line Tools (`xcode-select --install`).
 
@@ -35,6 +37,18 @@ Or run it straight from source:
 cargo run --release -- some.pdf another.pdf
 ```
 
+### Linux
+
+Install Rust 1.90 or newer, pkg-config, the Wayland client development headers, and the Poppler command-line tools (`poppler-utils` on Debian/Ubuntu or `poppler` on Arch). From the checkout, run:
+
+```sh
+cargo run --release -- first.pdf second.pdf
+```
+
+The Linux viewer opens PDFs in tabs and supports page navigation, zoom, rotation, and thumbnails. Use Ctrl+O to open another PDF, Ctrl+1 through Ctrl+9 to switch tabs, and Ctrl+B to toggle thumbnails. The file picker uses the desktop portal or Zenity. Settings are stored under `$XDG_CONFIG_HOME/lightweight-pdf-viewer/config.json`, defaulting to `~/.config/lightweight-pdf-viewer/config.json`.
+
+Text search and selection, embedded links and outlines, saving PDF annotations, printing, and opening standalone images currently require macOS.
+
 ## Using it
 
 Open PDFs with ⌘O, by dragging them onto the window, or from Finder. Drag the sidebar's edge to resize it.
@@ -50,6 +64,8 @@ The app reopens the windows and tabs you had open last time, including whether e
 | `"low"` | Only what's on screen. Flipping back to a tab shows its snapshot for a moment while it redraws. | Macs short on memory |
 | `"balanced"` (default) | A few screens of pages, and the last tab for a few seconds after you leave it. | Most people |
 | `"fast"` | More rendered pages, more of each document parsed, and pages drawn three at a time. Uses several times the memory. | Plenty of free memory |
+
+On Linux, Low and Balanced request smaller Vulkan allocations and budget 8 MiB and 24 MiB per window for cached page images. Visible pages stay readable even when they exceed that budget. See the [Linux memory measurements](docs/performance.md#linux-pdf-viewing-memory).
 
 Searching a document saves its text in `~/Library/Caches/Lightweight PDF/Search/`, so the next search of it, even after a relaunch, skips reading the PDF's text again. A textbook takes 2–5 MB. `"search_cache": { "max_mb": 256, "max_days": 30 }` sets how much is kept: documents not searched for `max_days` are deleted, and the least recently searched go first once the folder is over `max_mb`. `"max_mb": 0` turns it off. Edit → Clear Search Cache deletes it all.
 
@@ -90,7 +106,7 @@ cargo bench --bench search -- a.pdf b.pdf
 
 ## Requirements
 
-macOS 11 or later. It uses macOS's own PDF engine, so it runs on macOS only. Elsewhere the crate still builds with a stand-in engine, so the portable core can be tested and benchmarked.
+macOS 11 or later, or a Linux desktop with Poppler and a Vulkan or OpenGL ES driver.
 
 ## Contributing
 

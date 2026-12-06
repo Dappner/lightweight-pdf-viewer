@@ -267,7 +267,7 @@ pub fn show(
             action = Some(Action::Select(i));
         }
         response.context_menu(|ui| {
-            if ui.button("Show in Finder").clicked() {
+            if ui.button(widgets::platform_label("Show in Finder", "Open Containing Folder")).clicked() {
                 action = Some(Action::Reveal(i));
             }
             if ui.button("Copy Path").clicked() {
@@ -409,7 +409,11 @@ fn view_button(ui: &mut Ui, rect: Rect, menu: &ViewMenu, palette: &Palette) -> O
 /// A pen that shows or hides the annotate bar, shaded while it's showing.
 fn annotate_button(ui: &mut Ui, rect: Rect, on: bool, palette: &Palette) -> bool {
     let (response, stroke) = widgets::icon_button_at(ui, rect, ui.id().with("annotate"), on, palette);
-    let response = response.on_hover_text(if on { "Hide Annotate Bar (⌘⇧A)" } else { "Annotate (⌘⇧A)" });
+    let response = response.on_hover_text(if on {
+        crate::widgets::platform_label("Hide Annotate Bar (⌘⇧A)", "Hide Annotate Bar (Ctrl+Shift+A)")
+    } else {
+        crate::widgets::platform_label("Annotate (⌘⇧A)", "Annotate (Ctrl+Shift+A)")
+    });
     let painter = ui.painter();
     // A pen slanting up to the right, its tip at the bottom left.
     let c = rect.center();
@@ -430,7 +434,10 @@ fn annotate_button(ui: &mut Ui, rect: Rect, on: bool, palette: &Palette) -> bool
 /// Rotates left, as Preview's toolbar button does; with ⌥ held, right.
 fn rotate_button(ui: &mut Ui, rect: Rect, palette: &Palette) -> Option<Command> {
     let (response, stroke) = widgets::icon_button_at(ui, rect, ui.id().with("rotate"), false, palette);
-    let response = response.on_hover_text("Rotate Left (⌘L), ⌥-click to Rotate Right (⌘R)");
+    let response = response.on_hover_text(crate::widgets::platform_label(
+        "Rotate Left (⌘L), ⌥-click to Rotate Right (⌘R)",
+        "Rotate Left (Ctrl+L), Alt-click to Rotate Right (Ctrl+R)",
+    ));
     let painter = ui.painter();
     // A counterclockwise arrow: an arc from the top round the right to the left, with its
     // head at the top pointing left.

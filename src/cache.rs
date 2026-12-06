@@ -32,6 +32,9 @@ pub struct TextureCache {
 }
 
 impl TextureCache {
+    /// Minimum budget charge for a tile represented entirely by its cache entry.
+    pub const ENTRY_BYTES: usize = size_of::<(Key, Entry)>();
+
     pub fn new(budget: usize) -> Self {
         Self { entries: HashMap::default(), bytes: 0, budget, frame: 0, window: 0, latest: Vec::new() }
     }

@@ -705,7 +705,13 @@ fn page_menu(
             }
         }
         ui.separator();
-        if ui.add_enabled(text.selection().is_some(), Button::new("Copy").shortcut_text("⌘C")).clicked() {
+        if ui
+            .add_enabled(
+                text.selection().is_some(),
+                Button::new("Copy").shortcut_text(crate::widgets::platform_label("⌘C", "Ctrl+C")),
+            )
+            .clicked()
+        {
             text.copy(ui.ctx());
         }
         ui.separator();
@@ -720,12 +726,12 @@ fn page_menu(
                 item(ui, "Rotate This Page Left", "", Command::RotatePage { page, clockwise: false });
                 item(ui, "Rotate This Page Right", "", Command::RotatePage { page, clockwise: true });
                 ui.separator();
-                item(ui, "Rotate All Left", "⌘L", Command::RotateLeft);
-                item(ui, "Rotate All Right", "⌘R", Command::RotateRight);
+                item(ui, "Rotate All Left", crate::widgets::platform_label("⌘L", "Ctrl+L"), Command::RotateLeft);
+                item(ui, "Rotate All Right", crate::widgets::platform_label("⌘R", "Ctrl+R"), Command::RotateRight);
             }
             None => {
-                item(ui, "Rotate Left", "⌘L", Command::RotateLeft);
-                item(ui, "Rotate Right", "⌘R", Command::RotateRight);
+                item(ui, "Rotate Left", crate::widgets::platform_label("⌘L", "Ctrl+L"), Command::RotateLeft);
+                item(ui, "Rotate Right", crate::widgets::platform_label("⌘R", "Ctrl+R"), Command::RotateRight);
             }
         }
     });

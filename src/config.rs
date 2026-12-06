@@ -1,4 +1,4 @@
-//! User settings, kept in `~/Library/Application Support/Lightweight PDF/config.json`.
+//! User settings and paths for the app's persistent files.
 
 use std::path::{Path, PathBuf};
 
@@ -73,7 +73,11 @@ impl Default for SavedWindow {
 impl Config {
     /// Loads the user's settings.
     pub fn load() -> Self {
-        let mut config = support_file("config.json").map_or_else(Self::default, Self::load_from);
+        #[cfg(target_os = "linux")]
+        let path = xdg_dir("XDG_CONFIG_HOME", ".config").map(|dir| dir.join("config.json"));
+        #[cfg(not(target_os = "linux"))]
+        let path = support_file("config.json");
+        let mut config = path.map_or_else(Self::default, Self::load_from);
         config.search_cache_dir = search_index::user_dir();
         config.text_boxes_dir = text_boxes::dir();
         config
@@ -107,10 +111,22 @@ impl Config {
     }
 }
 
-/// A file in `~/Library/Application Support/Lightweight PDF/`, where the app keeps its state.
+/// A file in the user's application state directory.
 pub(crate) fn support_file(name: &str) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/Lightweight PDF").join(name))
+    #[cfg(target_os = "linux")]
+    let dir = xdg_dir("XDG_STATE_HOME", ".local/state")?;
+    #[cfg(not(target_os = "linux"))]
+    let dir = PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/Lightweight PDF");
+    Some(dir.join(name))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn xdg_dir(variable: &str, fallback: &str) -> Option<PathBuf> {
+    let base = std::env::var_os(variable).map(PathBuf::from).filter(|path| path.is_absolute()).or_else(|| {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        home.is_absolute().then(|| home.join(fallback))
+    })?;
+    Some(base.join("lightweight-pdf-viewer"))
 }
 
 /// Writes through a temporary file and a rename, so a crash never leaves a half-written file.

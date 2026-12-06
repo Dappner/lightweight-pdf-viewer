@@ -126,7 +126,7 @@ impl QuickOpen {
                 painter.text(
                     pos2(rect.right() - 10.0, rect.center().y),
                     Align2::RIGHT_CENTER,
-                    format!("⌘{}", i + 1),
+                    format!("{}{}", crate::widgets::platform_label("⌘", "Ctrl+"), i + 1),
                     FontId::proportional(11.5),
                     palette.text_weak,
                 );

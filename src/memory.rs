@@ -41,14 +41,14 @@ impl Memory {
     pub fn tuning(self) -> Tuning {
         match self {
             Memory::Low => Tuning {
-                texture_budget: 16 * MB,
+                texture_budget: if cfg!(target_os = "linux") { 8 * MB } else { 16 * MB },
                 pages_per_open: 16,
                 render_threads: 1,
                 prefetch: 0.25,
                 space_efficient_malloc: true,
             },
             Memory::Balanced => Tuning {
-                texture_budget: 48 * MB,
+                texture_budget: if cfg!(target_os = "linux") { 24 * MB } else { 48 * MB },
                 pages_per_open: 32,
                 render_threads: 1,
                 prefetch: 0.5,

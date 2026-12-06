@@ -1,3 +1,6 @@
 /target
 .DS_Store
-.claude/
+.claude/*
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/verify-lightweight-pdf/
