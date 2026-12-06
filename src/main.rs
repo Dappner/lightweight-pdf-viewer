@@ -2,10 +2,13 @@ use std::path::PathBuf;
 
 use eframe::egui;
 use lightweight_pdf_viewer::app::{self, App};
-use lightweight_pdf_viewer::{config::Config, finder, grey, history::History, memory, menu, titlebar};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use lightweight_pdf_viewer::memory;
+use lightweight_pdf_viewer::{config::Config, finder, grey, history::History, menu, titlebar};
 
 fn main() -> eframe::Result {
     let config = Config::load();
+    #[cfg(target_os = "macos")]
     memory::relaunch(config.memory);
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     finder::install();
@@ -14,15 +17,18 @@ fn main() -> eframe::Result {
         Some([x, y, w, h]) => app::window_at(egui::pos2(x, y), egui::vec2(w, h)),
         None => app::window_builder(),
     };
+    let wgpu_options = egui_wgpu::WgpuConfiguration {
+        // Two drawables instead of three. Each is a full-window buffer (28 MB for a
+        // near-full-screen window on a 14" MacBook Pro), and frames here are cheap to draw.
+        desired_maximum_frame_latency: Some(1),
+        ..Default::default()
+    };
+    #[cfg(target_os = "linux")]
+    let wgpu_options = linux_wgpu_options(wgpu_options, config.memory);
     let options = eframe::NativeOptions {
         viewport: main_window,
         renderer: eframe::Renderer::Wgpu,
-        wgpu_options: egui_wgpu::WgpuConfiguration {
-            // Two drawables instead of three. Each is a full-window buffer (28 MB for a
-            // near-full-screen window on a 14" MacBook Pro), and frames here are cheap to draw.
-            desired_maximum_frame_latency: Some(1),
-            ..Default::default()
-        },
+        wgpu_options,
         ..Default::default()
     };
     let dithering = options.dithering;
@@ -36,4 +42,24 @@ fn main() -> eframe::Result {
             Ok(Box::new(App::new(&cc.egui_ctx, config, History::load(), files)))
         }),
     )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_wgpu_options(
+    mut options: egui_wgpu::WgpuConfiguration,
+    memory: memory::Memory,
+) -> egui_wgpu::WgpuConfiguration {
+    if memory != memory::Memory::Fast
+        && let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup
+    {
+        // wgpu's Vulkan performance allocator starts its free list with 128 MiB blocks.
+        // The memory-focused allocator starts with 8 MiB blocks and grows as needed.
+        let default_descriptor = setup.device_descriptor.clone();
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut descriptor = default_descriptor(adapter);
+            descriptor.memory_hints = wgpu::MemoryHints::MemoryUsage;
+            descriptor
+        });
+    }
+    options
 }

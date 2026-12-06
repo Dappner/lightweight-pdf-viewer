@@ -374,7 +374,9 @@ impl State {
             .add_filter("PDF or image", &["pdf", "png", "jpg", "jpeg", "heic", "heif", "webp"])
             .pick_files()
             .unwrap_or_default();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        let files = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_files().unwrap_or_default();
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let files = crate::unsupported::pick_documents();
         for file in files {
             self.open_in(ctx, w, file);
@@ -535,6 +537,8 @@ impl State {
             }
             Output::Image { key, size, pixels } if self.is_active(key.doc()) => {
                 let (texture, bytes) = match pixels {
+                    // Charge even texture-free entries so long runs of blank pages stay bounded.
+                    Pixels::Solid(color) => (Texture::Solid(color), TextureCache::ENTRY_BYTES),
                     Pixels::Rgba(pixels) => {
                         let texture = ctx.load_texture("page", ColorImage::new(size, pixels), TextureOptions::LINEAR);
                         (Texture::Egui(texture), size[0] * size[1] * 4)

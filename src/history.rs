@@ -1,5 +1,4 @@
-//! Files you've opened, ranked by frecency, kept in
-//! `~/Library/Application Support/Lightweight PDF/history.json`.
+//! Files you've opened, ranked by frecency, kept in the user's application state directory.
 //!
 //! Each file has a score that halves every [`HALF_LIFE`] and grows by one per open, so files
 //! opened often and lately rank first. Each file also remembers where you left it.

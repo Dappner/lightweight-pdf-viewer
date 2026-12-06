@@ -1,6 +1,4 @@
-//! No-op stand-ins for the macOS integrations (menu bar, Finder, title bar, file dialog) on
-//! other platforms, where the crate builds only so its portable core can be tested and
-//! benchmarked.
+//! Stand-ins for the macOS menu bar, Finder, and title bar integrations on other platforms.
 
 pub mod finder {
     use std::path::PathBuf;
@@ -46,6 +44,7 @@ pub mod titlebar {
 }
 
 /// Files picked in an Open dialog.
+#[cfg(not(target_os = "linux"))]
 pub fn pick_documents() -> Vec<std::path::PathBuf> {
     Vec::new()
 }

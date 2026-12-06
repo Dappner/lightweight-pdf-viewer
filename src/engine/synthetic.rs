@@ -7,15 +7,14 @@
 //! which costs time in proportion to the pixels drawn, as rasterizing does. There are no
 //! links, outline or text: a document never opens for search, which then finds nothing.
 
-use std::convert::Infallible;
 use std::marker::PhantomData;
 use std::path::Path;
 
-use eframe::egui::{Rect, Vec2, vec2};
+use eframe::egui::{Vec2, vec2};
 
 use crate::layout::{Rotation, Rotations};
 use crate::renderer::{Link, OutlineEntry};
-use crate::text_boxes::{Highlight, PageSave, TextBox};
+use crate::text_boxes::{Highlight, TextBox};
 
 const LETTER: Vec2 = vec2(612.0, 792.0);
 
@@ -85,58 +84,6 @@ impl Page<'_> {
     }
 }
 
-pub fn save_annotations(_path: &Path, _pages: &[PageSave]) -> Result<super::SaveOutcome, String> {
-    Err("Saving annotations needs macOS".into())
-}
-
-pub fn print(_path: &Path, _rotations: &Rotations, _pages: &[PageSave]) -> Result<(), String> {
-    Err("Printing needs macOS".into())
-}
-
-pub struct TextDocument {
-    _none: Infallible,
-}
-
-pub struct TextPage {
-    _none: Infallible,
-}
-
-impl TextDocument {
-    pub fn open(_path: &Path, _rotations: &Rotations) -> Option<Self> {
-        None
-    }
-
-    pub fn close(self) {
-        match self._none {}
-    }
-
-    pub fn page(&self, _index: u32) -> Option<TextPage> {
-        match self._none {}
-    }
-}
-
-impl TextPage {
-    pub fn rotation(&self) -> Rotation {
-        match self._none {}
-    }
-
-    pub fn text(&self) -> Option<String> {
-        match self._none {}
-    }
-
-    pub fn boxes(&self) -> (Vec<u16>, Vec<Rect>) {
-        match self._none {}
-    }
-
-    pub fn char_top(&self, _index: u32) -> Option<f32> {
-        match self._none {}
-    }
-
-    pub fn line_rects(&self, _start: u32, _len: u32) -> Vec<Rect> {
-        match self._none {}
-    }
-}
-
 pub struct Bitmap<'a> {
     rgba: std::cell::RefCell<&'a mut [u8]>,
     width: u32,
@@ -149,7 +96,7 @@ impl<'a> Bitmap<'a> {
         Some(Self { rgba: std::cell::RefCell::new(rgba), width, height })
     }
 
-    pub fn draw(&self, _page: &Page, page_px: [f64; 2], top_left: [f64; 2]) {
+    pub fn draw(&self, _page: &Page, page_px: [f64; 2], top_left: [f64; 2]) -> Option<()> {
         let mut rgba = self.rgba.borrow_mut();
         let (w, h) = (self.width as i64, self.height as i64);
         let x0 = (top_left[0].round() as i64).clamp(0, w);
@@ -169,5 +116,6 @@ impl<'a> Bitmap<'a> {
                 row[(x * 4) as usize..(x * 4 + 4) as usize].copy_from_slice(&[v, v, v, 255]);
             }
         }
+        Some(())
     }
 }
