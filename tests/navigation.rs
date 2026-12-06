@@ -227,3 +227,112 @@ fn unfocused_windows_keep_rendered_pages_under_every_memory_preset() {
         let _ = std::fs::remove_file(second);
     }
 }
+
+/// Jumps record where they began: ⌘[ goes back there and ⌘] forward again, and Go to Page
+/// is a jump like any other.
+#[test]
+fn back_and_forward_retrace_jumps() {
+    let path = blank_pdf("retrace", 9);
+    let mut h = Harness::new();
+    h.app.open(&h.ctx, path.clone());
+    h.wait(|s| s.page_count == 9);
+    h.frame(vec![]);
+    h.press(Key::ArrowRight);
+    assert_eq!(h.app.stats().current_page, 1);
+    // Stepping a page isn't a jump.
+    assert_eq!(h.app.stats().retraceable, (false, false));
+
+    h.press(Key::End);
+    assert_eq!((h.app.stats().current_page, h.app.stats().retraceable), (8, (true, false)));
+
+    h.app.run(&h.ctx, 0, Command::GoToPage);
+    h.frame(vec![]);
+    h.frame(vec![Event::Text("4".into())]);
+    h.press(Key::Enter);
+    assert_eq!(h.app.stats().current_page, 3);
+
+    h.press_with(Key::OpenBracket, Modifiers::COMMAND);
+    assert_eq!((h.app.stats().current_page, h.app.stats().retraceable), (8, (true, true)));
+    h.press_with(Key::OpenBracket, Modifiers::COMMAND);
+    assert_eq!((h.app.stats().current_page, h.app.stats().retraceable), (1, (false, true)));
+    h.press_with(Key::OpenBracket, Modifiers::COMMAND);
+    assert_eq!(h.app.stats().current_page, 1, "went back past the first place");
+
+    h.press_with(Key::CloseBracket, Modifiers::COMMAND);
+    h.press_with(Key::CloseBracket, Modifiers::COMMAND);
+    assert_eq!((h.app.stats().current_page, h.app.stats().retraceable), (3, (true, false)));
+
+    // A new jump leaves nothing to go forward to.
+    h.press_with(Key::OpenBracket, Modifiers::COMMAND);
+    h.press(Key::Home);
+    let stats = h.app.stats();
+    let _ = std::fs::remove_file(path);
+    assert_eq!((stats.current_page, stats.retraceable), (0, (true, false)));
+}
+
+/// The Go to Page dialog takes the keys while it's open, and Escape closes it.
+#[test]
+fn go_to_page_takes_the_keyboard_until_dismissed() {
+    let path = blank_pdf("go-to", 9);
+    let mut h = Harness::new();
+    h.app.open(&h.ctx, path.clone());
+    h.wait(|s| s.page_count == 9);
+    h.frame(vec![]);
+
+    h.press_with(Key::G, Modifiers::COMMAND | Modifiers::ALT);
+    h.frame(vec![]);
+    // Typed into the dialog, not taken as paging down.
+    h.press(Key::Space);
+    h.press(Key::End);
+    assert_eq!(h.app.stats().current_page, 0);
+    h.press(Key::Escape);
+    h.press(Key::End);
+    assert_eq!(h.app.stats().current_page, 8, "the dialog kept the keyboard after Escape");
+
+    // A number past the end goes to the last page.
+    h.press(Key::Home);
+    h.press_with(Key::G, Modifiers::COMMAND | Modifiers::ALT);
+    h.frame(vec![]);
+    h.frame(vec![Event::Text("500".into())]);
+    h.press(Key::Enter);
+    let page = h.app.stats().current_page;
+    let _ = std::fs::remove_file(path);
+    assert_eq!(page, 8);
+}
+
+/// A file rewritten on disk (by LaTeX, say) is shown as it now is, on the page it was on.
+#[test]
+fn a_file_changed_on_disk_reloads_where_it_was() {
+    let path = blank_pdf("reload", 6);
+    let mut h = Harness::new();
+    h.app.open(&h.ctx, path.clone());
+    h.wait(|s| s.page_count == 6 && s.ready);
+    for _ in 0..3 {
+        h.press(Key::ArrowRight);
+    }
+    h.press(Key::End);
+    h.press_with(Key::OpenBracket, Modifiers::COMMAND);
+    assert_eq!(h.app.stats().current_page, 3);
+
+    assert_eq!(blank_pdf("reload", 12), path);
+    h.wait(|s| s.page_count == 12 && s.ready);
+    let stats = h.app.stats();
+    assert_eq!(stats.current_page, 3);
+    assert_eq!(stats.retraceable, (false, true), "reloading forgot where Forward goes");
+
+    // The page it was on is gone: it lands on the last one there is.
+    blank_pdf("reload", 2);
+    h.wait(|s| s.page_count == 2 && s.ready);
+    let page = h.app.stats().current_page;
+
+    // A tab whose file changed while it was in the background shows it as it now is.
+    let other = blank_pdf("reload-other", 2);
+    h.app.open(&h.ctx, other.clone());
+    h.wait(|s| s.tabs == 2 && s.page_count == 2 && s.ready);
+    blank_pdf("reload", 7);
+    h.press_with(Key::Num1, Modifiers::COMMAND);
+    h.wait(|s| s.active == 0 && s.page_count == 7 && s.ready);
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(other);
+    assert_eq!(page, 1);
+}

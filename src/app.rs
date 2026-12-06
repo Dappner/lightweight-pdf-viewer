@@ -29,7 +29,8 @@ use crate::sidebar::{self, Mode as SidebarMode};
 use crate::tab::DocState;
 use crate::tab_bar;
 use crate::view::{MAX_ZOOM, MIN_ZOOM, Wants, fit_width_zoom};
-use crate::window::{Request, Shared, Window, snapshot_texture};
+use crate::watch::{Stamp, Watched, Watcher};
+use crate::window::{self, Request, Shared, Window, snapshot_texture};
 
 const DEFAULT_SIZE: Vec2 = vec2(960.0, 1080.0);
 /// How far a new window is offset from the one it was opened from.
@@ -56,6 +57,9 @@ pub struct State {
     texture_budget: usize,
     /// What each window wanted rendered in its latest frame, by serial.
     wants: HashMap<u64, Wants>,
+    /// The tabs showing, as the file watcher was last told: each one's document, window and
+    /// the version of its file it shows.
+    watched: Vec<(DocId, ViewportId, Option<Stamp>)>,
     /// Tiles and thumbnails received from the render thread, and how many of them were
     /// thrown away on arrival (their tab had gone to the background).
     rendered: u64,
@@ -100,6 +104,12 @@ pub enum Command {
         page: usize,
         clockwise: bool,
     },
+    /// Returns to the place the active tab last jumped away from.
+    Back,
+    /// Returns to the place Back last left.
+    Forward,
+    /// Shows or hides the Go to Page dialog.
+    GoToPage,
     /// Opens the find bar, or focuses it.
     Find,
     FindNext,
@@ -132,6 +142,8 @@ pub struct Stats {
     pub page_count: usize,
     /// How far the active tab's current page is turned clockwise, in degrees.
     pub rotation: i32,
+    /// The active tab has a place to go back to, and one to go forward to.
+    pub retraceable: (bool, bool),
     pub texture_bytes: usize,
     /// Compressed snapshots held by background tabs.
     pub snapshot_bytes: usize,
@@ -252,6 +264,7 @@ impl State {
         let mut app = Self {
             shared: Shared {
                 renderer: Renderer::spawn(ctx.clone(), tuning.render_threads, tuning.pages_per_open),
+                watcher: Watcher::spawn(ctx.clone()),
                 cache: TextureCache::new(tuning.texture_budget),
                 prefetch: tuning.prefetch,
                 launched: config.memory,
@@ -268,6 +281,7 @@ impl State {
             quitting: false,
             texture_budget: tuning.texture_budget,
             wants: HashMap::default(),
+            watched: Vec::new(),
             rendered: 0,
             discarded: 0,
         };
@@ -338,6 +352,13 @@ impl State {
             .iter()
             .enumerate()
             .find_map(|(w, window)| window.tabs.iter().position(|t| t.id == doc).map(|i| (w, i)))
+    }
+
+    /// The window and tab whose file, changed on disk, is opening anew as document `doc`.
+    fn find_reload(&self, doc: DocId) -> Option<(usize, usize)> {
+        self.windows.iter().enumerate().find_map(|(w, window)| {
+            window.tabs.iter().position(|t| t.reload.is_some_and(|r| r.doc == doc)).map(|i| (w, i))
+        })
     }
 
     fn is_active(&self, doc: DocId) -> bool {
@@ -503,7 +524,7 @@ impl State {
             | Output::Outline { doc, .. } => *doc,
             Output::Image { key, .. } | Output::Failed(key) => key.doc(),
         };
-        if let Some((w, _)) = self.find_doc(doc) {
+        if let Some((w, _)) = self.find_doc(doc).or_else(|| self.find_reload(doc)) {
             ctx.request_repaint_of(self.windows[w].viewport);
         }
         if matches!(output, Output::Image { .. }) {
@@ -511,6 +532,35 @@ impl State {
         }
         match output {
             Output::Opened { doc, result } => {
+                if let Some((w, i)) = self.find_reload(doc) {
+                    let window = &mut self.windows[w];
+                    let (viewport, active) = (window.viewport, window.active == i);
+                    let tab = &mut window.tabs[i];
+                    let Some(reload) = tab.reload.take() else { return };
+                    let boxes = &tab.text_boxes;
+                    if boxes.unsaved() || boxes.saving() || boxes.typing() {
+                        // Edited meanwhile, on the file as it was: that stays, to reload once
+                        // the edits are saved or reverted.
+                        self.shared.renderer.forget(doc);
+                        return;
+                    }
+                    // The tab now shows this version, or as near as it can.
+                    tab.stamp = reload.stamp;
+                    if result.is_err() {
+                        // Not a PDF as it is now (half written, say): the old pages stay until
+                        // it changes again.
+                        self.shared.renderer.forget(doc);
+                        return;
+                    }
+                    // A file that changed on disk has loaded: its tab shows it, where it was.
+                    let mut restore = window::place_to_restore(tab);
+                    if let (Some(place), Ok(sizes)) = (&mut restore, &result) {
+                        // On its last page, if the page it was on is gone.
+                        place.page = place.page.min(sizes.len().saturating_sub(1));
+                    }
+                    window::replace(ctx, &mut self.shared, tab, doc, restore, viewport, active);
+                    tab.quiet_find = tab.search.is_some();
+                }
                 let Some((w, i)) = self.find_doc(doc) else { return };
                 let tab = &mut self.windows[w].tabs[i];
                 let restore = tab.restore.take();
@@ -528,10 +578,26 @@ impl State {
                             tab.view.render_zoom = tab.view.zoom;
                             tab.view.go_to_place(&layout, place.page, place.y);
                         }
+                        // A reload can leave fewer pages than the one that was showing.
+                        tab.view.current_page = tab.view.current_page.min(layout.page_count().saturating_sub(1));
                         DocState::Ready(layout)
                     }
                     Err(e) => DocState::Failed(e),
                 };
+                // A search carried over from the file as it was covers the pages it has now.
+                let pages = match (&tab.doc, &tab.search) {
+                    (DocState::Ready(layout), Some(search)) if search.page_count() != layout.page_count() => {
+                        Some(layout.page_count())
+                    }
+                    _ => None,
+                };
+                if let Some(pages) = pages {
+                    let (viewport, active) = (self.windows[w].viewport, self.windows[w].active == i);
+                    let tab = &mut self.windows[w].tabs[i];
+                    tab.restore = restore;
+                    window::restart_search(ctx, &self.shared, tab, pages, viewport, active);
+                    tab.restore = None;
+                }
             }
             Output::Image { key, size, pixels } if self.is_active(key.doc()) => {
                 let (texture, bytes) = match pixels {
@@ -553,6 +619,8 @@ impl State {
                 let tab = &mut self.windows[w].tabs[i];
                 if matches!(tab.doc, DocState::Ready(_)) && !tab.path.exists() {
                     tab.doc = DocState::Failed(format!("{} was moved or deleted", tab.path.display()));
+                    // Shown again should the file come back, even just as it was.
+                    tab.stamp = None;
                     self.shared.cache.evict_doc(key.doc());
                 }
             }
@@ -686,6 +754,7 @@ impl State {
                 _ => 0,
             }),
             rotation: active.map_or(0, |t| t.rotations.of(t.view.current_page as u32).degrees()),
+            retraceable: window.retraceable(),
             texture_bytes: self.shared.cache.bytes(),
             snapshot_bytes: self
                 .windows
@@ -764,6 +833,7 @@ impl State {
         menu::set_annotating(self.windows[self.focused].annotating());
         menu::set_unsaved(self.windows[self.focused].unsaved());
         menu::set_tabs(self.windows[self.focused].tabs.len());
+        menu::set_retraceable(self.windows[self.focused].retraceable());
 
         let changed = external || close || !requests.is_empty();
         for request in requests {
@@ -791,6 +861,20 @@ impl State {
 
         self.save_session(false);
         self.request_renders();
+        self.watch_files();
+    }
+
+    /// Tells the file watcher which tabs are showing, when that has changed.
+    fn watch_files(&mut self) {
+        let showing = || self.windows.iter().filter_map(|w| Some((w.viewport, w.active_tab()?)));
+        if showing().map(|(viewport, tab)| (tab.id, viewport, tab.stamp)).eq(self.watched.iter().copied()) {
+            return;
+        }
+        self.watched = showing().map(|(viewport, tab)| (tab.id, viewport, tab.stamp)).collect();
+        let files = showing()
+            .map(|(viewport, tab)| Watched { doc: tab.id, path: tab.path.clone(), stamp: tab.stamp, viewport })
+            .collect();
+        self.shared.watcher.set(files);
     }
 
     /// Hands the render thread what every window wants (see [`Self::render_queue`]) and
@@ -1109,6 +1193,39 @@ mod tests {
         state.handle(&ctx, Output::Failed(tile(doc)));
         assert!(matches!(state.windows[0].tabs[0].doc, DocState::Failed(_)));
         assert!(!state.shared.cache.contains(&tile(doc)), "tiles were not released");
+    }
+
+    #[test]
+    fn a_reload_that_fails_or_meets_new_edits_keeps_the_pages_showing() {
+        use crate::tab::Reload;
+        use crate::text_boxes::TextBox;
+        for edited in [false, true] {
+            let (ctx, mut state, doc) = app();
+            let tab = &mut state.windows[0].tabs[0];
+            tab.doc = DocState::Ready(DocLayout::new(vec![Vec2::splat(100.0)], Default::default()));
+            // The file as it has become; the tab's own isn't there, so it shows no version.
+            let new =
+                crate::watch::stamp(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml").as_path());
+            assert!(new.is_some() && tab.stamp.is_none());
+            tab.reload = Some(Reload { doc: 99, stamp: new });
+            let result = if edited {
+                // Edited while the new version was opening.
+                tab.text_boxes.set_file(0, Vec::new(), Vec::new());
+                tab.text_boxes.change(0, |boxes| boxes.push(TextBox::new(Pos2::new(0.5, 0.5), "note".into())));
+                assert!(tab.text_boxes.unsaved());
+                Ok(vec![Vec2::splat(100.0); 3])
+            } else {
+                Err("half written".to_string())
+            };
+            state.handle(&ctx, Output::Opened { doc: 99, result });
+            let tab = &state.windows[0].tabs[0];
+            assert!(tab.reload.is_none());
+            assert_eq!(tab.id, doc, "edited {edited}: the document showing was replaced");
+            assert!(matches!(&tab.doc, DocState::Ready(layout) if layout.page_count() == 1));
+            assert!(state.shared.cache.contains(&tile(doc)), "edited {edited}: its pages were dropped");
+            // Left to reload once the edits are saved; a file that didn't open waits for a change.
+            assert_eq!(tab.stamp.is_none(), edited);
+        }
     }
 
     #[test]

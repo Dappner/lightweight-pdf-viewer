@@ -5,8 +5,8 @@ use eframe::egui::ahash::HashSet;
 use std::path::PathBuf;
 
 use eframe::egui::{
-    self, Align2, CentralPanel, ColorImage, Context, FontId, Frame, Id, Key as KeyCode, Modifiers, Popup, Pos2, Rect,
-    SidePanel, TextureHandle, TextureOptions, TopBottomPanel, ViewportBuilder, ViewportId, vec2,
+    self, Align2, CentralPanel, ColorImage, Context, FontId, Frame, Id, Key as KeyCode, Modifiers, PointerButton,
+    Popup, Pos2, Rect, SidePanel, TextureHandle, TextureOptions, TopBottomPanel, ViewportBuilder, ViewportId, vec2,
 };
 
 use crate::annotate::{self, Tool};
@@ -15,19 +15,22 @@ use crate::cache::TextureCache;
 use crate::config::Config;
 use crate::engine;
 use crate::find_bar;
+use crate::go_to::{self, GoTo};
 use crate::history::{self, History};
+use crate::jumps::{Cause, Mark};
 use crate::layout::{DocLayout, PageLayout, Rotations};
 use crate::quick_open::{Outcome, QuickOpen};
 use crate::renderer::{DocId, Key, Renderer, Snapshot, Target};
 use crate::search::{Anchor, Search};
 use crate::settings::{self, Settings};
 use crate::sidebar::{self, Mode as SidebarMode};
-use crate::tab::{DocState, Tab};
+use crate::tab::{DocState, Reload, Tab, View};
 use crate::tab_bar::{self, Action};
 use crate::text_boxes::{self, PageSave, Saving, TextBoxes};
 use crate::text_layers::TextLayers;
 use crate::theme::{Palette, palette};
 use crate::view::{Canvas, Wants, fit_width_zoom};
+use crate::watch::{self, Watcher};
 
 /// Seconds a tab you switched away from keeps its tiles, so flipping straight back is sharp.
 const PARK_SECONDS: f64 = 3.0;
@@ -41,6 +44,8 @@ const PRINT_FAILED_SECONDS: f64 = 5.0;
 /// State shared by every window.
 pub struct Shared {
     pub renderer: Renderer,
+    /// Tells when the file of a tab on screen changes on disk.
+    pub watcher: Watcher,
     pub cache: TextureCache,
     /// Screen heights rendered ahead of the visible area (see [`crate::memory::Tuning`]).
     pub prefetch: f32,
@@ -72,6 +77,9 @@ impl Shared {
     fn forget(&mut self, tab: &Tab) {
         self.remember(tab);
         self.renderer.forget(tab.id);
+        if let Some(reload) = tab.reload {
+            self.renderer.forget(reload.doc);
+        }
         self.cache.evict_doc(tab.id);
         self.failed.retain(|k| k.doc() != tab.id);
     }
@@ -103,6 +111,8 @@ pub struct Window {
     quick_open: Option<QuickOpen>,
     /// The ⌘, settings, while they are open.
     settings: Option<Settings>,
+    /// The ⌥⌘G Go to Page dialog, while it is open.
+    go_to: Option<GoTo>,
     pub(crate) sidebar: bool,
     sidebar_mode: SidebarMode,
     /// The annotate bar's tool, while it's showing.
@@ -130,6 +140,7 @@ impl Window {
             active: 0,
             quick_open: None,
             settings: None,
+            go_to: None,
             sidebar: true,
             sidebar_mode: SidebarMode::Pages,
             annotate: None,
@@ -155,9 +166,11 @@ impl Window {
         let id = shared.next_id;
         shared.next_id += 1;
         let rotations = shared.history.rotations(&path);
-        shared.renderer.open(id, path.clone(), rotations.clone(), self.viewport);
         let restore = shared.history.place(&path);
-        self.tabs.push(Tab::new(id, path, rotations, restore, shared.config.text_boxes_dir.as_deref()));
+        // Before the file is opened: a change in between is then seen as one, and reloads.
+        let tab = Tab::new(id, path.clone(), rotations.clone(), restore, shared.config.text_boxes_dir.as_deref());
+        shared.renderer.open(id, path, rotations, self.viewport);
+        self.tabs.push(tab);
         self.activate(ctx, shared, self.tabs.len() - 1);
     }
 
@@ -209,6 +222,8 @@ impl Window {
         }
         if self.active != index {
             self.visible_ready = false;
+            // It asked for a page of the tab that was showing.
+            self.go_to = None;
         }
         self.active = index;
 
@@ -342,6 +357,9 @@ impl Window {
     pub fn route_repaints(&self, shared: &Shared) {
         for tab in &self.tabs {
             shared.renderer.set_viewport(tab.id, self.viewport);
+            if let Some(reload) = tab.reload {
+                shared.renderer.set_viewport(reload.doc, self.viewport);
+            }
             tab.text.set_viewport(self.viewport);
             if let Some(search) = &tab.search {
                 search.set_viewport(self.viewport);
@@ -363,10 +381,20 @@ impl Window {
         match command {
             Command::QuickOpen => {
                 self.settings = None;
+                self.go_to = None;
                 self.toggle_quick_open(shared);
             }
+            Command::GoToPage => {
+                let pages = self.layout_pages().filter(|_| self.go_to.is_none());
+                self.quick_open = None;
+                self.settings = None;
+                self.go_to = pages.map(GoTo::new);
+            }
+            Command::Back => self.retrace(false),
+            Command::Forward => self.retrace(true),
             Command::Settings => {
                 self.quick_open = None;
+                self.go_to = None;
                 self.settings = match self.settings {
                     Some(_) => None,
                     None => Some(Settings::default()),
@@ -434,6 +462,14 @@ impl Window {
         search.wake();
     }
 
+    /// How many pages the active tab's document has, once it has loaded.
+    fn layout_pages(&self) -> Option<usize> {
+        match &self.active_tab()?.doc {
+            DocState::Ready(layout) => Some(layout.page_count()),
+            _ => None,
+        }
+    }
+
     /// The top of the active tab's viewport, where a search without a current match starts
     /// from.
     fn find_anchor(&self) -> Option<Anchor> {
@@ -447,7 +483,10 @@ impl Window {
 
     fn find_step(&mut self, forward: bool) {
         let Some(anchor) = self.find_anchor() else { return };
-        if let Some(search) = self.tabs.get_mut(self.active).and_then(|t| t.search.as_mut()) {
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && let Some(search) = &mut tab.search
+        {
+            tab.quiet_find = false;
             search.step(forward, anchor);
         }
     }
@@ -461,8 +500,12 @@ impl Window {
             return;
         };
         search.update(ctx, anchor, tab.view.current_page);
-        if let Some((page, area)) = search.take_reveal() {
+        if let Some((page, area)) = search.take_reveal()
+            && !std::mem::take(&mut tab.quiet_find)
+        {
+            let from = mark(&tab.view, layout);
             tab.view.reveal(layout, page, area);
+            tab.jumps.record(from, landing(&mut tab.view, layout), Cause::Find);
         }
     }
 
@@ -511,16 +554,43 @@ impl Window {
         }
     }
 
+    /// Moves the active tab's view with `go`, recording where it was for Back to return to.
+    fn jump(&mut self, go: impl FnOnce(&mut View, &DocLayout)) {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let DocState::Ready(layout) = &tab.doc else { return };
+        // There's no place to record until the first frame has set the zoom.
+        if tab.view.zoom == 0.0 {
+            return go(&mut tab.view, layout);
+        }
+        let from = mark(&tab.view, layout);
+        go(&mut tab.view, layout);
+        tab.jumps.record(from, landing(&mut tab.view, layout), Cause::Navigation);
+    }
+
+    /// Goes back to the place the active tab last jumped away from, or `forward` again to
+    /// the one Back last left.
+    fn retrace(&mut self, forward: bool) {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let DocState::Ready(layout) = &tab.doc else { return };
+        if tab.view.zoom == 0.0 {
+            return;
+        }
+        let here = mark(&tab.view, layout);
+        let to = if forward { tab.jumps.forward(here) } else { tab.jumps.back(here) };
+        if let Some(to) = to {
+            tab.view.go_to_place(layout, to.page, to.y);
+        }
+    }
+
+    /// Whether the active tab has a place to go back to, and one to go forward to.
+    pub fn retraceable(&self) -> (bool, bool) {
+        self.active_tab().map_or((false, false), |t| (t.jumps.can_go_back(), t.jumps.can_go_forward()))
+    }
+
     /// Follows a link or outline entry.
     fn follow(&mut self, target: Target) {
         match target {
-            Target::Page { page, y } => {
-                if let Some(tab) = self.tabs.get_mut(self.active)
-                    && let DocState::Ready(layout) = &tab.doc
-                {
-                    tab.view.go_to_point(layout, page as usize, y);
-                }
-            }
+            Target::Page { page, y } => self.jump(|view, layout| view.go_to_point(layout, page as usize, y)),
             Target::Url(url) => {
                 if ["http://", "https://", "mailto:"].iter().any(|scheme| url.starts_with(scheme)) {
                     let _ = std::process::Command::new("open").arg(&url).spawn();
@@ -576,12 +646,7 @@ impl Window {
     fn rotate(&mut self, ctx: &Context, shared: &mut Shared, page: Option<u32>, clockwise: bool) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         let restore = match &tab.doc {
-            DocState::Ready(layout) if tab.view.zoom > 0.0 => {
-                let place = tab.view.place(layout);
-                // A page that fit the window's width fits it again once turned.
-                let fits = (tab.view.zoom - fit_width_zoom(layout, tab.view.viewport.width())).abs() < 1e-3;
-                Some(history::Place { zoom: if fits { 0.0 } else { place.zoom }, ..place })
-            }
+            DocState::Ready(_) => place_to_restore(tab),
             // Turned again before the last turn (or the first open) loaded: keep where that lands.
             DocState::Loading => tab.restore,
             _ => return,
@@ -675,6 +740,29 @@ impl Window {
         }
     }
 
+    /// Starts showing the tabs whose files changed on disk as they now are. A tab showing
+    /// pages keeps them until the new file has loaded (see [`replace`]). A tab with edits
+    /// not yet saved is left as it is: they were made to the file as it was.
+    fn check_changed(&mut self, ctx: &Context, shared: &mut Shared) {
+        let changed = shared.watcher.changed();
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let boxes = &tab.text_boxes;
+            if !changed.contains(&tab.id) || tab.reload.is_some() || boxes.unsaved() || boxes.saving() || boxes.typing()
+            {
+                continue;
+            }
+            if matches!(tab.doc, DocState::Ready(_)) {
+                // Stamped before the file is opened, so a change in between reloads again.
+                tab.reload = Some(Reload { doc: shared.next_id, stamp: watch::stamp(&tab.path) });
+                shared.renderer.open(shared.next_id, tab.path.clone(), tab.rotations.clone(), self.viewport);
+                shared.next_id += 1;
+            } else {
+                // Nothing to keep on screen: it failed to open, or is still opening.
+                reopen(ctx, shared, tab, tab.restore, self.viewport, index == self.active);
+            }
+        }
+    }
+
     /// Gives the selected text box the size or colour the annotate bar changed from `old` to
     /// `new`.
     fn restyle_selected_box(&mut self, old: &annotate::Style, new: &annotate::Style) {
@@ -701,7 +789,7 @@ impl Window {
     }
 
     fn modal_open(&self) -> bool {
-        self.quick_open.is_some() || self.settings.is_some()
+        self.quick_open.is_some() || self.settings.is_some() || self.go_to.is_some()
     }
 
     /// Keyboard shortcuts. In the app, the menu bar receives the ⌘ shortcuts before egui
@@ -733,6 +821,9 @@ impl Window {
                 (cmd | shift, KeyCode::CloseCurlyBracket, Command::NextTab),
                 (cmd | alt, KeyCode::ArrowLeft, Command::PreviousTab),
                 (cmd | alt, KeyCode::ArrowRight, Command::NextTab),
+                (cmd, KeyCode::OpenBracket, Command::Back),
+                (cmd, KeyCode::CloseBracket, Command::Forward),
+                (cmd | alt, KeyCode::G, Command::GoToPage),
                 (cmd, KeyCode::O, Command::Open),
                 (cmd, KeyCode::S, Command::Save),
                 (cmd, KeyCode::P, Command::Print),
@@ -767,6 +858,13 @@ impl Window {
                         .filter(|(_, k)| i.consume_key(cmd, **k))
                         .map(|(n, _)| Command::SelectTab(n)),
                 );
+            }
+            // A mouse's side buttons, as in a browser.
+            if i.pointer.button_pressed(PointerButton::Extra1) {
+                commands.push(Command::Back);
+            }
+            if i.pointer.button_pressed(PointerButton::Extra2) {
+                commands.push(Command::Forward);
             }
             commands
         });
@@ -832,13 +930,18 @@ impl Window {
         let none = Modifiers::NONE;
         let shift = Modifiers::SHIFT;
         let page_scroll = (view.viewport.height() - LINE_SCROLL).max(LINE_SCROLL);
+        let from = mark(view, layout);
+        // To the first or last page, which Back returns from.
+        let mut jumped = false;
 
         ctx.input_mut(|i| {
             if i.consume_key(cmd, KeyCode::ArrowUp) || i.consume_key(none, KeyCode::Home) {
                 view.go_to_page(layout, 0);
+                jumped = true;
             }
             if i.consume_key(cmd, KeyCode::ArrowDown) || i.consume_key(none, KeyCode::End) {
                 view.go_to_page(layout, layout.page_count() - 1);
+                jumped = true;
             }
             if i.consume_key(shift, KeyCode::Space) || i.consume_key(none, KeyCode::PageUp) {
                 view.scroll_by(vec2(0.0, -page_scroll));
@@ -863,6 +966,9 @@ impl Window {
                 view.go_to_page(layout, layout.spread(top).end);
             }
         });
+        if jumped {
+            tab.jumps.record(from, landing(view, layout), Cause::Navigation);
+        }
     }
 
     /// `now` is egui's clock.
@@ -935,6 +1041,7 @@ impl Window {
         }
         self.selection_keys(ctx);
         self.check_saves(ctx, shared);
+        self.check_changed(ctx, shared);
         self.update_find(ctx);
 
         let palette = palette(ctx.style().visuals.dark_mode);
@@ -1090,7 +1197,10 @@ impl Window {
             let now = ctx.input(|i| i.time);
             let top = tab_bar::HEIGHT + if annotate_bar.is_some() { annotate::HEIGHT } else { 0.0 };
             match find_bar::show(ctx, self.serial, top, search, &palette) {
-                Some(find_bar::Action::Edited) => search.edited(now),
+                Some(find_bar::Action::Edited) => {
+                    tab.quiet_find = false;
+                    search.edited(now);
+                }
                 Some(find_bar::Action::Next) => self.find_step(true),
                 Some(find_bar::Action::Previous) => self.find_step(false),
                 Some(find_bar::Action::Close) => self.tabs[self.active].search = None,
@@ -1104,6 +1214,24 @@ impl Window {
             self.quick_open = None;
             if let Outcome::Open(path) = outcome {
                 requests.push(Request::Open(vec![path]));
+            }
+        }
+
+        // Of the document showing, as it now is: a reload can change how many pages it has.
+        match self.layout_pages() {
+            Some(pages) => {
+                if let Some(go_to) = &mut self.go_to {
+                    go_to.pages = pages;
+                }
+            }
+            None => self.go_to = None,
+        }
+        if let Some(go_to) = &mut self.go_to
+            && let Some(outcome) = go_to.show(ctx, &palette)
+        {
+            self.go_to = None;
+            if let go_to::Outcome::Go(page) = outcome {
+                self.jump(|view, layout| view.go_to_page(layout, page));
             }
         }
 
@@ -1145,8 +1273,39 @@ fn empty_state(ui: &mut egui::Ui, palette: &Palette, text: &str) {
     );
 }
 
-/// Reopens `tab`'s file as a new document, at `restore`: its tiles, links, outline positions
-/// and text layers go with the old one. The search starts over with the same text.
+/// Where the reader is in `view`, for Back and Forward. Only meaningful once the zoom is set.
+fn mark(view: &View, layout: &DocLayout) -> Mark {
+    let place = view.place(layout);
+    Mark { page: place.page, y: place.y }
+}
+
+/// Where a jump just made lands, for Back and Forward. The jump may aim past the end of the
+/// document (the last page is shorter than the window, say): it is held to where the pages
+/// can scroll, as they then will be, so the place recorded is the one the reader ends up at.
+fn landing(view: &mut View, layout: &DocLayout) -> Mark {
+    let height = view.viewport.height();
+    if let Some(offset) = &mut view.pending_offset
+        && height.is_finite()
+    {
+        let end = layout.content_size(view.zoom, view.viewport.width()).y - height;
+        offset.y = offset.y.min(end.max(0.0));
+    }
+    mark(view, layout)
+}
+
+/// Where `tab` shows its file, to show it there again once the file is reopened; `None`
+/// before its first frame, which leaves it where it would open.
+pub(crate) fn place_to_restore(tab: &Tab) -> Option<history::Place> {
+    let DocState::Ready(layout) = &tab.doc else { return tab.restore };
+    if tab.view.zoom == 0.0 {
+        return tab.restore;
+    }
+    let place = tab.view.place(layout);
+    // A page that fit the window's width fits it again, turned or resized as it may be.
+    let fits = (tab.view.zoom - fit_width_zoom(layout, tab.view.viewport.width())).abs() < 1e-3;
+    Some(history::Place { zoom: if fits { 0.0 } else { place.zoom }, ..place })
+}
+
 /// The edits in `boxes` to write into the PDF, each box placed on its page as `layout` shows it.
 fn save_job(
     ctx: &Context,
@@ -1161,8 +1320,7 @@ fn save_job(
     })
 }
 
-/// Reopens `tab`'s file. A search is carried over; a background tab's stays idle until the tab
-/// is shown, when its pending edit starts the search.
+/// Reopens `tab`'s file as a new document, at `restore`, showing nothing until it has loaded.
 fn reopen(
     ctx: &Context,
     shared: &mut Shared,
@@ -1171,13 +1329,36 @@ fn reopen(
     viewport: ViewportId,
     active: bool,
 ) {
+    let id = shared.next_id;
+    shared.next_id += 1;
+    // Stamped before the file is opened, so a change in between is seen as one.
+    tab.stamp = watch::stamp(&tab.path);
+    shared.renderer.open(id, tab.path.clone(), tab.rotations.clone(), viewport);
+    tab.doc = DocState::Loading;
+    replace(ctx, shared, tab, id, restore, viewport, active);
+}
+
+/// Makes `id`, the tab's file opened anew, the document `tab` shows, at `restore` once it has
+/// loaded: the old one's tiles, links, outline positions and text layers go with it. A search
+/// is carried over and starts again with the same text; a background tab's stays idle until
+/// the tab is shown, when its pending edit starts the search.
+pub(crate) fn replace(
+    ctx: &Context,
+    shared: &mut Shared,
+    tab: &mut Tab,
+    id: DocId,
+    restore: Option<history::Place>,
+    viewport: ViewportId,
+    active: bool,
+) {
+    // A reload still opening is of a version this one replaces.
+    if let Some(reload) = tab.reload.take().filter(|reload| reload.doc != id) {
+        shared.renderer.forget(reload.doc);
+    }
     shared.renderer.forget(tab.id);
     shared.cache.evict_doc(tab.id);
     shared.failed.retain(|k| k.doc() != tab.id);
-    tab.id = shared.next_id;
-    shared.next_id += 1;
-    shared.renderer.open(tab.id, tab.path.clone(), tab.rotations.clone(), viewport);
-    tab.doc = DocState::Loading;
+    tab.id = id;
     tab.restore = restore;
     tab.snapshot = None;
     tab.snapshot_texture = None;
@@ -1186,17 +1367,31 @@ fn reopen(
     tab.outline = None;
     tab.outline_requested = false;
     tab.text = TextLayers::new(tab.path.clone(), tab.rotations.clone());
-    if let Some(old) = tab.search.take() {
-        let start = restore.map_or(0, |p| p.page);
-        let store = shared.config.search_store();
-        let mut search = Search::new(ctx, tab.path.clone(), tab.rotations.clone(), old.page_count(), start, store);
-        search.set_viewport(viewport);
-        search.query = old.query.clone();
-        search.focus = false;
-        search.edited(ctx.input(|i| i.time));
-        if !active {
-            search.suspend();
-        }
-        tab.search = Some(search);
+    if let Some(pages) = tab.search.as_ref().map(Search::page_count) {
+        restart_search(ctx, shared, tab, pages, viewport, active);
     }
+}
+
+/// Starts `tab`'s search over with the same text, in its file as it now is, of `pages` pages.
+/// A background tab's stays idle until the tab is shown.
+pub(crate) fn restart_search(
+    ctx: &Context,
+    shared: &Shared,
+    tab: &mut Tab,
+    pages: usize,
+    viewport: ViewportId,
+    active: bool,
+) {
+    let Some(old) = tab.search.take() else { return };
+    let start = tab.restore.map_or(0, |p| p.page);
+    let store = shared.config.search_store();
+    let mut search = Search::new(ctx, tab.path.clone(), tab.rotations.clone(), pages, start, store);
+    search.set_viewport(viewport);
+    search.query = old.query.clone();
+    search.focus = false;
+    search.edited(ctx.input(|i| i.time));
+    if !active {
+        search.suspend();
+    }
+    tab.search = Some(search);
 }

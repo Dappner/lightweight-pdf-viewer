@@ -2,7 +2,8 @@
 //! matches the ⌘ shortcuts shown in the menus before key events reach egui. The page layout
 //! items show a checkmark next to the active tab's layout, and Annotate one while it's on.
 //! Revert to Saved is enabled while the active tab has unsaved edits, and Move Tab to New Window
-//! while the window has more than one tab.
+//! while the window has more than one tab, and Back and Forward while the active tab has a
+//! place to go to.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -30,6 +31,8 @@ static ANNOTATING: Mutex<bool> = Mutex::new(false);
 static UNSAVED: Mutex<bool> = Mutex::new(false);
 /// How many tabs the focused window has; Move Tab to New Window needs two.
 static TABS: Mutex<usize> = Mutex::new(0);
+/// Whether the focused window's active tab has a place to go back to, and forward to.
+static RETRACEABLE: Mutex<(bool, bool)> = Mutex::new((false, false));
 
 define_class!(
     // SAFETY: NSObject has no subclassing requirements and MenuTarget does not implement Drop.
@@ -74,6 +77,8 @@ fn validate(item: &NSMenuItem) -> bool {
         }
         Some(Command::Revert) => *UNSAVED.lock().unwrap(),
         Some(Command::MoveTabToNewWindow) => *TABS.lock().unwrap() > 1,
+        Some(Command::Back) => RETRACEABLE.lock().unwrap().0,
+        Some(Command::Forward) => RETRACEABLE.lock().unwrap().1,
         _ => true,
     }
 }
@@ -111,6 +116,11 @@ pub fn set_unsaved(unsaved: bool) {
 /// Tells the menu how many tabs the focused window has.
 pub fn set_tabs(tabs: usize) {
     *TABS.lock().unwrap() = tabs;
+}
+
+/// Tells the menu whether the active tab has a place to go back to, and forward to.
+pub fn set_retraceable(retraceable: (bool, bool)) {
+    *RETRACEABLE.lock().unwrap() = retraceable;
 }
 
 pub fn take() -> Vec<Command> {
@@ -185,6 +195,15 @@ pub fn install(ctx: &egui::Context) {
                 Item("Rotate Right", Command::RotateRight, "r", cmd),
                 Separator,
                 Item("Annotate", Command::ToggleAnnotate, "a", cmd_shift),
+            ],
+        ),
+        (
+            "Go",
+            vec![
+                Item("Back", Command::Back, "[", cmd),
+                Item("Forward", Command::Forward, "]", cmd),
+                Separator,
+                Item("Go to Page…", Command::GoToPage, "g", cmd_option),
             ],
         ),
         (

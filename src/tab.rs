@@ -4,11 +4,13 @@ use std::path::PathBuf;
 use eframe::egui::{Rect, TextureHandle, Vec2};
 
 use crate::history::Place;
+use crate::jumps::Jumps;
 use crate::layout::{DocLayout, Rotations};
 use crate::renderer::{DocId, Link, OutlineEntry, Snapshot};
 use crate::search::Search;
 use crate::text_boxes::TextBoxes;
 use crate::text_layers::TextLayers;
+use crate::watch::{self, Stamp};
 
 pub enum DocState {
     Loading,
@@ -41,6 +43,25 @@ pub struct Tab {
     pub text: TextLayers,
     /// Text boxes on the pages, and edits to them not yet saved into the file.
     pub text_boxes: TextBoxes,
+    /// The places jumped away from, which Back and Forward return to.
+    pub jumps: Jumps,
+    /// The file as it was on disk when the tab last opened it; `None` if it wasn't there.
+    pub stamp: Option<Stamp>,
+    /// The file as it has since become, opening anew. The tab shows the old document until
+    /// the new one has loaded, so reloading doesn't blank the window.
+    pub reload: Option<Reload>,
+    /// The search started over because the file was reloaded: its first match is found
+    /// again, but the pages stay where they are rather than scroll to it.
+    pub quiet_find: bool,
+}
+
+/// A tab's file, changed on disk, opening anew.
+#[derive(Clone, Copy)]
+pub struct Reload {
+    /// The document it opens as.
+    pub doc: DocId,
+    /// The file as it was on disk when this began.
+    pub stamp: Option<Stamp>,
 }
 
 /// Scroll and zoom state of a tab. Survives while the tab is in the background.
@@ -95,6 +116,10 @@ impl Tab {
             search: None,
             text: TextLayers::new(path.clone(), rotations),
             text_boxes: TextBoxes::load(&path, text_boxes_dir),
+            jumps: Jumps::default(),
+            stamp: watch::stamp(&path),
+            reload: None,
+            quiet_find: false,
         }
     }
 }
