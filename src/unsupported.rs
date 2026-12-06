@@ -30,6 +30,8 @@ pub mod menu {
 
     pub fn set_tabs(_tabs: usize) {}
 
+    pub fn set_retraceable(_retraceable: (bool, bool)) {}
+
     pub fn take() -> Vec<Command> {
         Vec::new()
     }

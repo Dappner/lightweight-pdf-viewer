@@ -15,6 +15,8 @@ Most PDF apps are heavy. This one does one thing: shows PDFs, quickly and cheapl
 - **Visible windows stay readable.** Every window keeps its current rendered pages, including when another app has focus.
 - **Light on memory.** Rendered pages share one fixed GPU budget across all tabs, and only the pages near the screen are rendered. Pages you have scrolled past are let go instead of piling up, so memory stays flat however long you read.
 - **Light on CPU.** Nothing redraws unless something changes. Pages are drawn with macOS's built-in PDF engine, the same one Preview uses.
+- **Made for long documents.** Follow a link, an outline entry or a search match, then press ⌘[ to go back to where you were. ⌥⌘G goes to a page by number.
+- **Follows the file.** A PDF rebuilt by LaTeX or Typst, or exported again, is shown as it now is, on the page you were on.
 - **Native.** Real macOS menu bar, Finder "Open With", drag and drop.
 
 ## Install
@@ -40,6 +42,10 @@ cargo run --release -- some.pdf another.pdf
 Open PDFs with ⌘O, by dragging them onto the window, or from Finder. Drag the sidebar's edge to resize it.
 
 Drag a tab onto another window's tab strip to move it there. Dropping it away from an existing strip opens a new window; a window's last tab closes its source window when moved into another one.
+
+Jumping around a document remembers where you were: after following a link, picking an outline entry or a thumbnail, going to a page, to the first or last page, or to a search match, ⌘[ goes back and ⌘] forward again, as in a browser (a mouse's side buttons do the same). Scrolling isn't a jump. Stepping through search matches counts as one, so ⌘[ returns to where you started searching.
+
+When a file changes on disk, its tab shows the new version within a second or two, at the same page and zoom, keeping the old pages on screen until the new ones have loaded. The app checks the file of each tab on screen once a second; background tabs catch up when you switch to them. A tab with highlights or text boxes not yet saved keeps showing the file as it was until you save or revert them.
 
 The app reopens the windows and tabs you had open last time, including whether each window's sidebar was open or collapsed. Settings live in `~/Library/Application Support/Lightweight PDF/config.json`; set `"restore_tabs": false` there to start empty instead.
 
@@ -67,6 +73,8 @@ Searching a document saves its text in `~/Library/Caches/Lightweight PDF/Search/
 | ⌘F | Find text (Enter / ⇧Enter or ⌘G / ⌘⇧G for next / previous match, Esc to close) |
 | Space / ⇧Space | Page down / up |
 | ⌘↑ / ⌘↓ | First / last page |
+| ⌥⌘G | Go to a page by number (or click the page number in the tab bar) |
+| ⌘[ / ⌘] | Back / forward through the places you jumped from |
 
 ## Benchmark
 
