@@ -11,6 +11,11 @@ use crate::theme::Palette;
 const BUTTON_RADIUS: u8 = 6;
 const ICON_STROKE: f32 = 1.3;
 
+/// Labels for controls whose keyboard gestures differ between platforms.
+pub const fn platform_label(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") { mac } else { other }
+}
+
 /// An icon button in `rect`, shaded while `on` (a mode it toggles is active) or hovered.
 /// Returns its response and the stroke to draw its icon with.
 pub fn icon_button_at(ui: &mut Ui, rect: Rect, id: Id, on: bool, palette: &Palette) -> (Response, Stroke) {

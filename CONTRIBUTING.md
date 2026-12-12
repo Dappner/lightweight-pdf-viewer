@@ -4,9 +4,9 @@ Bug reports and pull requests are welcome. For anything larger than a fix, open 
 
 ## Building
 
-You need macOS, [Rust](https://rustup.rs) and the Xcode Command Line Tools. `cargo run --release -- some.pdf` runs the app; `./scripts/bundle.sh` builds `Lightweight PDF.app`.
+Follow the [platform setup instructions](README.md#install), then use `cargo run --release -- some.pdf` to run the app. On macOS, `./scripts/bundle.sh` builds `Lightweight PDF.app`.
 
-On other platforms the crate builds with a synthetic engine in place of CoreGraphics and PDFKit, so the portable core (layout, caching, search, text boxes) can be tested there. `cargo check --target aarch64-apple-darwin` type-checks the macOS code from Linux.
+Linux uses Poppler for PDF geometry and rendering. Platforms without a native backend use a synthetic engine for portable tests. `cargo check --target aarch64-apple-darwin` type-checks the macOS code from Linux.
 
 ## Before sending a pull request
 

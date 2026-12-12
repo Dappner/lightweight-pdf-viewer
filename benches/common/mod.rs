@@ -15,8 +15,8 @@ pub fn footprint_mb() -> f64 {
     info.ri_phys_footprint as f64 / 1_048_576.0
 }
 
-/// Resident memory (the closest Linux has to macOS's footprint); with the synthetic engine
-/// this measures the app's own memory, without CoreGraphics' caches.
+/// Resident memory of the viewer process on Linux. Poppler subprocesses are measured separately
+/// by the OS and are excluded from this figure.
 #[cfg(not(target_os = "macos"))]
 pub fn footprint_mb() -> f64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();

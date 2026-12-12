@@ -1,7 +1,7 @@
 //! Page text saved to disk, so searching a document again (even after a relaunch) reads it
-//! from a small file instead of extracting it with PDFKit, which takes seconds for a book.
+//! from a small file instead of extracting it again, which takes seconds for a book.
 //!
-//! Each document gets one file in `~/Library/Caches/Lightweight PDF/Search/`, named after
+//! Each document gets one file in the user's cache directory, named after
 //! the PDF's identity (device, inode, size, modification time) and how text is folded
 //! ([`text::rules`]), so an edited PDF or a new app version starts a new file and the old one
 //! ages out. The header repeats that identity, and each page is a record with its own
@@ -66,8 +66,11 @@ pub struct Store {
 
 /// The user's folder for saved page text.
 pub fn user_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Caches/Lightweight PDF/Search"))
+    #[cfg(target_os = "linux")]
+    let dir = crate::config::xdg_dir("XDG_CACHE_HOME", ".cache")?;
+    #[cfg(not(target_os = "linux"))]
+    let dir = PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches/Lightweight PDF");
+    Some(dir.join("Search"))
 }
 
 impl Store {

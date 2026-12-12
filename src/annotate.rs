@@ -100,7 +100,14 @@ pub fn show(ui: &mut Ui, tool: Tool, style: &Style, palette: &Palette) -> Option
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Done").on_hover_text("Leave annotate mode (⌘⇧A)").clicked() {
+                if ui
+                    .button("Done")
+                    .on_hover_text(crate::widgets::platform_label(
+                        "Leave annotate mode (⌘⇧A)",
+                        "Leave annotate mode (Ctrl+Shift+A)",
+                    ))
+                    .clicked()
+                {
                     action = Some(Action::Done);
                 }
             });

@@ -150,3 +150,38 @@ when necessary so the ordinary drag response and screen-coordinate drop hit test
 complete. Poll only during tab drags. The headless regression covers losing the pointer
 and dropping into another strip from either the main or a secondary window, including
 closing the emptied source and rerouting the destination viewport.
+
+## Linux PDF viewing memory
+
+On an Intel Alder Lake-UP3 integrated GPU (i915, native Wayland), wgpu's Vulkan
+`MemoryUsage` allocation policy saved 120 MiB of driver-resident memory for the
+Low and Balanced presets. The default performance policy starts with a 128 MiB
+block. The smaller policy starts with 8 MiB and grows on demand. Fast retains
+the performance policy.
+
+| Workload | Previous resident GPU memory | Smaller allocations |
+| --- | ---: | ---: |
+| Empty window | 176.75 MiB | 56.51 MiB |
+| 25-page color and text PDF open | 184.76 MiB | 64.53 MiB |
+
+Each value is the median of three launches of the same debug build with only
+the allocation hint varied, using a fresh profile, a 461 × 490 window and the
+default backend selection. Samples were taken 3.5 seconds after launch. On
+i915, sum the `drm-resident-*` fields in `/proc/<pid>/fdinfo` once per unique
+DRM client ID. Process RSS from `smaps_rollup` was about 88 MiB in both PDF
+runs. Driver residency and process RSS have different accounting and should
+be reported separately.
+
+Linux keeps 8 MiB of cached page images per window on Low and 24 MiB on
+Balanced, with visible tiles protected on all presets. Scrolling back beyond
+the smaller cache can require another rasterization. Uniform tiles use one
+color and the existing egui atlas. For other tiles, Poppler's packed RGB
+output streams directly into the destination through 12 KiB of scratch space.
+
+A separate X11 software-rendering test measured the full set of changes while
+browsing four 90-page grayscale image PDFs on Balanced. Each run opened a
+fresh profile, paged forward, zoomed six steps, scrolled, and switched tabs.
+Peak combined proportional set size (PSS) for the viewer and its active
+Poppler children was 224.5–226.5 MiB before and 212.4–217.8 MiB after (two
+runs per build). The sampler read Linux process accounting about every 20 ms
+and identified Poppler children by executable name. Shorter peaks can be missed.

@@ -36,6 +36,7 @@ impl GreyTexture {
 
 /// A cached tile's or thumbnail's texture. Dropping it frees it.
 pub enum Texture {
+    Solid(Color32),
     Egui(TextureHandle),
     Grey(Arc<GreyTexture>),
 }
@@ -43,6 +44,7 @@ pub enum Texture {
 impl Texture {
     pub fn image(&self) -> Image {
         match self {
+            Texture::Solid(color) => Image::Solid(*color),
             Texture::Egui(handle) => Image::Egui(handle.id()),
             Texture::Grey(grey) => Image::Grey(grey.clone()),
         }
@@ -52,6 +54,7 @@ impl Texture {
 /// A cached tile or thumbnail, ready to paint.
 #[derive(Clone)]
 pub enum Image {
+    Solid(Color32),
     Egui(TextureId),
     Grey(Arc<GreyTexture>),
 }
@@ -65,6 +68,12 @@ pub fn paint(painter: &Painter, image: Image, rect: Rect) {
 /// `Painter::image` does.
 pub fn paint_part(painter: &Painter, image: Image, rect: Rect, uv: Rect, tint: Color32) {
     match image {
+        Image::Solid(color) => painter.image(
+            TextureId::default(),
+            rect,
+            Rect::from_min_max(eframe::epaint::WHITE_UV, eframe::epaint::WHITE_UV),
+            color * tint,
+        ),
         Image::Egui(id) => painter.image(id, rect, uv, tint),
         Image::Grey(texture) => {
             let tile = Tile { texture, rect, uv, tint, slot: AtomicU32::new(0) };
@@ -466,6 +475,33 @@ mod tests {
             let mut pixels = grey.clone();
             pixels[100] = odd;
             assert_eq!(to_grey(&pixels), None, "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn solid_pages_match_image_edges_and_color() {
+        let Some(gpu) = gpu() else { return };
+        let color = Color32::from_rgb(209, 26, 31);
+        let rect = Rect::from_min_max(pos2(3.25, 2.5), pos2(24.75, 20.0));
+        for format in [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Bgra8UnormSrgb] {
+            let render = |solid| {
+                draw(&gpu, format, [64, 48], 2.0, |ctx| {
+                    let painter = ctx.layer_painter(egui::LayerId::background());
+                    if solid {
+                        paint(&painter, Image::Solid(color), rect);
+                    } else {
+                        let tex = ctx.load_texture(
+                            "solid reference",
+                            ColorImage::filled([4, 4], color),
+                            TextureOptions::LINEAR,
+                        );
+                        paint(&painter, Image::Egui(tex.id()), rect);
+                    }
+                })
+            };
+            let reference = render(false);
+            assert_ne!(reference[0..4], reference[(64 * 12 + 12) * 4..][..4]);
+            assert!(reference == render(true), "{format:?}: solid tile differs from its texture");
         }
     }
 

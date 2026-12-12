@@ -989,7 +989,7 @@ impl<'a> Bitmap<'a> {
     /// Draws the page on a white background, scaled to `page_px` pixels with its top-left
     /// corner at `top_left` (pixels from the bitmap's top-left; CoreGraphics' origin is the
     /// bottom-left).
-    pub fn draw(&self, page: &Page, page_px: [f64; 2], top_left: [f64; 2]) {
+    pub fn draw(&self, page: &Page, page_px: [f64; 2], top_left: [f64; 2]) -> Option<()> {
         let display = page.size();
         let (dw, dh) = (display.x as f64, display.y as f64);
         let c = Some(&*self.ctx);
@@ -1009,6 +1009,7 @@ impl<'a> Bitmap<'a> {
             PageSource::Image(image) => image.draw(&self.ctx),
         }
         CGContext::restore_g_state(c);
+        Some(())
     }
 }
 
@@ -1074,7 +1075,7 @@ mod tests {
         let size = page.size();
         let (w, h) = (size.x as usize, size.y as usize);
         let mut rgba = vec![0u8; w * h * 4];
-        Bitmap::new(&mut rgba, w as u32, h as u32).unwrap().draw(&page, [w as f64, h as f64], [0.0, 0.0]);
+        Bitmap::new(&mut rgba, w as u32, h as u32).unwrap().draw(&page, [w as f64, h as f64], [0.0, 0.0]).unwrap();
         let pixels = at.iter().map(|&(x, y)| rgba[(y * w + x) * 4..][..4].try_into().unwrap()).collect();
         (size, pixels)
     }
@@ -1141,7 +1142,7 @@ mod tests {
             assert_eq!(text.page(0).unwrap().rotation().degrees(), native.geometry.rotation);
             let [w, h] = [page.size().x as u32, page.size().y as u32];
             let mut rgba = vec![0; (w * h * 4) as usize];
-            Bitmap::new(&mut rgba, w, h).unwrap().draw(&page, [w as f64, h as f64], [0.0, 0.0]);
+            Bitmap::new(&mut rgba, w, h).unwrap().draw(&page, [w as f64, h as f64], [0.0, 0.0]).unwrap();
             for (x, y, expected) in [
                 (65.0, 75.0, RED),
                 (115.0, 75.0, RED),
@@ -1155,7 +1156,10 @@ mod tests {
                 if expected == RED {
                     let origin = [px as f64 - 8.0, py as f64 - 8.0];
                     let mut tile = vec![0; 16 * 16 * 4];
-                    Bitmap::new(&mut tile, 16, 16).unwrap().draw(&page, [w as f64, h as f64], [-origin[0], -origin[1]]);
+                    Bitmap::new(&mut tile, 16, 16)
+                        .unwrap()
+                        .draw(&page, [w as f64, h as f64], [-origin[0], -origin[1]])
+                        .unwrap();
                     assert_near(&tile[(8 * 16 + 8) * 4..][..4], RED, (8, 8));
                 }
             }
@@ -1274,7 +1278,10 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let (w, h) = (40, 20);
         let mut rgba = vec![0u8; w * h * 4];
-        Bitmap::new(&mut rgba, w as u32, h as u32).unwrap().draw(&doc.page(0).unwrap(), [40.0, 20.0], [0.0, 0.0]);
+        Bitmap::new(&mut rgba, w as u32, h as u32)
+            .unwrap()
+            .draw(&doc.page(0).unwrap(), [40.0, 20.0], [0.0, 0.0])
+            .unwrap();
         let pixel = |x: usize, y: usize| &rgba[(y * w + x) * 4..][..4];
         assert_near(pixel(5, 3), RED, (5, 3));
         assert_near(pixel(35, 3), BLUE, (35, 3));

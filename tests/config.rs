@@ -66,14 +66,20 @@ impl Harness {
     }
 }
 
-/// A blank PDF with `pages` pages.
+/// A marked page repeated throughout the document so scrolling exercises the texture budget.
 fn write_pdf(path: &Path, pages: usize) {
     let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", i + 3)).collect();
     let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         format!("<< /Type /Pages /Kids [{}] /Count {pages} >>", kids.join(" ")),
     ];
-    objects.extend((0..pages).map(|_| "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_string()));
+    let content_id = pages + 3;
+    objects.extend(
+        (0..pages)
+            .map(|_| format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content_id} 0 R >>")),
+    );
+    let marks = "1 0 0 RG 4 w 0 0 m 612 792 l 0 792 m 612 0 l S";
+    objects.push(format!("<< /Length {} >>\nstream\n{marks}\nendstream", marks.len()));
     let mut pdf = String::from("%PDF-1.4\n");
     let mut offsets = Vec::new();
     for (i, object) in objects.iter().enumerate() {
@@ -251,6 +257,8 @@ fn texture_budget_holds_with_a_single_tab() {
         peak = peak.max(h.app.stats().texture_bytes);
     }
     assert!(h.app.stats().current_page > 100, "scrolled through the document");
-    assert!(peak <= 16 << 20, "textures reached {} MB over a 16 MB budget", peak >> 20);
+    let budget = Memory::Low.tuning().texture_budget;
+    assert!(peak > budget / 2, "fixture did not exercise the texture cache: {peak} bytes");
+    assert!(peak <= budget, "textures reached {peak} bytes with a {budget} byte budget");
     let _ = std::fs::remove_dir_all(dir);
 }

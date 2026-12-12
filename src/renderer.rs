@@ -154,6 +154,8 @@ pub enum Output {
 }
 
 pub enum Pixels {
+    /// Uniform paper, margins, and fills need only one color.
+    Solid(Color32),
     /// Premultiplied, in the layout egui uploads, so taking them in on the UI thread doesn't
     /// copy them.
     Rgba(Vec<Color32>),
@@ -163,6 +165,12 @@ pub enum Pixels {
 
 impl Pixels {
     fn tile(rgba: Vec<Color32>) -> Self {
+        if cfg!(target_os = "linux")
+            && let Some(&color) = rgba.first()
+            && rgba.iter().all(|&pixel| pixel == color)
+        {
+            return Pixels::Solid(color);
+        }
         grey::to_grey(&rgba).map_or(Pixels::Rgba(rgba), Pixels::Grey)
     }
 }
@@ -392,35 +400,39 @@ fn worker(shared: &(Mutex<Queue>, Condvar), ctx: &egui::Context, pages_per_open:
         // this long-lived thread.
         engine::autoreleasepool(|| {
             let current = match open.iter().position(|o| o.id == doc_id) {
-                Some(i) => Some(open.remove(i)),
+                Some(i) => Ok(open.remove(i)),
                 None => {
                     // Close documents over the limit before opening another.
                     let excess = (open.len() + 1).saturating_sub(limit);
                     open.drain(..excess);
-                    Document::open(&path, &rotations).map(|doc| OpenDoc { id: doc_id, doc, pages: HashSet::new() })
+                    engine::open_document(&path, &rotations).map(|doc| OpenDoc {
+                        id: doc_id,
+                        doc,
+                        pages: HashSet::new(),
+                    })
                 }
             };
             // Opening a one-page document touches only page zero. Keep it for the first
             // render: images decode eagerly, so dropping it here would decode them twice.
             let pages = if matches!(&work, Work::Control(Control::Open(_)))
-                && current.as_ref().is_some_and(|o| o.doc.page_count() == 1)
+                && current.as_ref().is_ok_and(|o| o.doc.page_count() == 1)
             {
                 Some(vec![0])
             } else {
                 pages
             };
             match (&current, work) {
-                (Some(o), work) => run(&o.doc, doc_id, work, &out),
-                (None, Work::Control(Control::Open(doc))) => {
-                    out.send(Output::Opened { doc, result: Err(format!("Could not open {}", path.display())) })
+                (Ok(o), work) => run(&o.doc, doc_id, work, &out),
+                (Err(err), Work::Control(Control::Open(doc))) => {
+                    out.send(Output::Opened { doc, result: Err(err.clone()) })
                 }
-                (None, Work::Control(Control::Snapshot(job))) => {
+                (Err(_), Work::Control(Control::Snapshot(job))) => {
                     out.send(Output::Snapshot { doc: job.doc, snapshot: None })
                 }
-                (None, Work::Control(Control::Outline(doc))) => out.send(Output::Outline { doc, entries: vec![] }),
-                (None, Work::Render(batch)) => batch.into_iter().for_each(|key| out.send(Output::Failed(key))),
+                (Err(_), Work::Control(Control::Outline(doc))) => out.send(Output::Outline { doc, entries: vec![] }),
+                (Err(_), Work::Render(batch)) => batch.into_iter().for_each(|key| out.send(Output::Failed(key))),
             }
-            if let Some(mut o) = current {
+            if let Ok(mut o) = current {
                 o.pages.extend(pages.iter().flatten());
                 if pages.is_some() && o.pages.len() <= pages_per_open {
                     open.push(o);
@@ -531,7 +543,7 @@ fn render_tiles(page: &Page, run: &[Key]) -> Option<Vec<Output>> {
         page,
         [page_px[0] as f64, page_px[1] as f64],
         [-(origin[0] as f64), -(origin[1] as f64)],
-    );
+    )?;
     let [w, h] = [w as usize, h as usize];
     if let [key] = *run {
         return Some(vec![Output::Image { key, size: [w, h], pixels: Pixels::tile(strip) }]);
@@ -540,7 +552,10 @@ fn render_tiles(page: &Page, run: &[Key]) -> Option<Vec<Output>> {
     let tiles = run.iter().enumerate().map(|(i, &key)| {
         let x = i * tile;
         let tw = tile.min(w - x);
-        let pixels = strip.chunks_exact(w).flat_map(|row| &row[x..x + tw]).copied().collect();
+        let mut pixels = Vec::with_capacity(tw * h);
+        for row in strip.chunks_exact(w) {
+            pixels.extend_from_slice(&row[x..x + tw]);
+        }
         Output::Image { key, size: [tw, h], pixels: Pixels::tile(pixels) }
     });
     Some(tiles.collect())
@@ -549,7 +564,7 @@ fn render_tiles(page: &Page, run: &[Key]) -> Option<Vec<Output>> {
 fn render_thumb(page: &Page, key: Key, width: u32) -> Option<Output> {
     let h = thumb_height(page.size(), width);
     let mut pixels: Vec<Color32> = bytemuck::allocation::zeroed_vec((width * h) as usize);
-    Bitmap::new(bytemuck::cast_slice_mut(&mut pixels), width, h)?.draw(page, [width as f64, h as f64], [0.0, 0.0]);
+    Bitmap::new(bytemuck::cast_slice_mut(&mut pixels), width, h)?.draw(page, [width as f64, h as f64], [0.0, 0.0])?;
     Some(Output::Image { key, size: [width as usize, h as usize], pixels: Pixels::tile(pixels) })
 }
 
@@ -564,7 +579,7 @@ fn render_snapshot(doc: &Document, job: &SnapshotJob) -> Option<Snapshot> {
         let bitmap = Bitmap::new(&mut rgba, w, h)?;
         for p in &job.pages {
             let Some(page) = doc.page(p.page) else { continue };
-            bitmap.draw(&page, [p.width as f64, p.height as f64], [p.x as f64, p.y as f64]);
+            bitmap.draw(&page, [p.width as f64, p.height as f64], [p.x as f64, p.y as f64])?;
         }
     }
     let mut qoi = qoi::encode_to_vec(&rgba, w, h).ok()?;
@@ -599,8 +614,9 @@ mod tests {
         assert_eq!(*requests.lock().unwrap(), [first, second]);
     }
 
-    fn rgba(pixels: Pixels) -> Vec<Color32> {
+    fn rgba(pixels: Pixels, size: [usize; 2]) -> Vec<Color32> {
         match pixels {
+            Pixels::Solid(color) => vec![color; size[0] * size[1]],
             Pixels::Rgba(p) => p,
             Pixels::Grey(p) => p.into_iter().map(Color32::from_gray).collect(),
         }
@@ -695,12 +711,12 @@ mod tests {
         images.push(render_thumb(&page, Key::Thumb { doc: 0, page: 1, width: 108 }, 108).expect("render thumb"));
         for image in images {
             let Output::Image { key, size, pixels } = image else { panic!("not an image") };
-            let pixels = rgba(pixels);
+            let pixels = rgba(pixels, size);
             if row.contains(&key)
                 && let Some(Output::Image { pixels: alone, .. }) =
                     render_tiles(&page, &[key]).and_then(|t| t.into_iter().next())
             {
-                let alone = rgba(alone);
+                let alone = rgba(alone, size);
                 // Image resampling rounds differently by a level, and a lone tile's clip can
                 // shade a few edge pixels, so allow that much.
                 let off = pixels.iter().zip(&alone).filter(|(a, b)| (0..4).any(|i| a[i].abs_diff(b[i]) > 1)).count();
