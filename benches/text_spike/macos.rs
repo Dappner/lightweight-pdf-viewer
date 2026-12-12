@@ -68,6 +68,23 @@ fn char_bounds(page: &PDFPage, text: &NSString) -> (Vec<[f32; 4]>, usize) {
     (rects, empty)
 }
 
+fn line_bounds(page: &PDFPage, text: &NSString) -> Vec<[f32; 4]> {
+    let len = text.length();
+    if len == 0 {
+        return Vec::new();
+    }
+    let Some(sel) = (unsafe { page.selectionForRange(NSRange::new(0, len)) }) else {
+        return Vec::new();
+    };
+    let lines = unsafe { sel.selectionsByLine() };
+    (0..lines.count())
+        .map(|i| {
+            let b = unsafe { lines.objectAtIndex(i).boundsForPage(page) };
+            [b.origin.x as f32, b.origin.y as f32, b.size.width as f32, b.size.height as f32]
+        })
+        .collect()
+}
+
 fn child(path: &str) {
     let count = unsafe { open(path).pageCount() };
     let step = (count / SAMPLE_PAGES).max(1);
@@ -104,13 +121,7 @@ fn child(path: &str) {
                 empty += e;
 
                 let t = Instant::now();
-                if let Some(sel) = unsafe { page.selectionForRange(NSRange::new(0, len)) } {
-                    let by_line = unsafe { sel.selectionsByLine() };
-                    for l in 0..by_line.count() {
-                        std::hint::black_box(unsafe { by_line.objectAtIndex(l).boundsForPage(&page) });
-                    }
-                    lines += by_line.count();
-                }
+                lines += std::hint::black_box(line_bounds(&page, &text)).len();
                 lines_t.push(t.elapsed());
 
                 let b = unsafe { page.boundsForBox(PDFDisplayBox::CropBox) };
@@ -147,11 +158,12 @@ fn child(path: &str) {
         100.0 * hits_on_text as f64 / (n * HIT_POINTS) as f64,
     );
 
-    whole_document(path, count);
+    whole_document(path, count, "characters", |page, text| char_bounds(page, text).0);
+    whole_document(path, count, "lines", line_bounds);
 }
 
 /// Builds every page's text layer, as a worker would for the whole document.
-fn whole_document(path: &str, count: usize) {
+fn whole_document(path: &str, count: usize, mode: &str, bounds: impl Fn(&PDFPage, &NSString) -> Vec<[f32; 4]>) {
     let base = footprint_mb();
     let sampler = PeakSampler::start();
     let t = Instant::now();
@@ -163,7 +175,7 @@ fn whole_document(path: &str, count: usize) {
             autoreleasepool(|_| {
                 let page = unsafe { doc.pageAtIndex(i) }.unwrap();
                 let layer = match unsafe { page.string() } {
-                    Some(text) => (text.to_string(), char_bounds(&page, &text).0),
+                    Some(text) => (text.to_string(), bounds(&page, &text)),
                     None => (String::new(), vec![]),
                 };
                 layers.push(layer);
@@ -180,7 +192,7 @@ fn whole_document(path: &str, count: usize) {
     let text_bytes: usize = layers.iter().map(|(t, _)| t.len()).sum();
     let rect_bytes: usize = layers.iter().map(|(_, r)| r.len() * 16).sum();
     println!(
-        "  whole document: {:.2} s ({:.1} ms/page), peak +{:.1} MB; layer {:.2} MB text + {:.2} MB rects \
+        "  whole document ({mode}): {:.2} s ({:.1} ms/page), peak +{:.1} MB; layer {:.2} MB text + {:.2} MB rects \
          ({:.0} KB/page avg)",
         total.as_secs_f64(),
         ms(total) / count.max(1) as f64,

@@ -80,6 +80,11 @@ impl Selection {
         self.start().page..self.end().page + 1
     }
 
+    /// Whether the selection covers the page without knowing its text length.
+    pub fn covers_page(&self, page: u32) -> bool {
+        self.start() <= (Caret { page, index: 0 }) && self.end() >= Caret::page_end(page)
+    }
+
     /// The selected units of `page`, whose text is `len` units long.
     pub fn range_on(&self, page: u32, len: u32) -> Option<Range<u32>> {
         let (start, end) = (self.start(), self.end());
@@ -171,7 +176,11 @@ impl TextLayer {
         self.lines.iter().filter_map(move |line| {
             let from = line.range.start.max(range.start);
             let to = line.range.end.min(range.end);
-            let rect = (from..to).fold(Rect::NOTHING, |r, i| r.union(self.rects[i as usize]));
+            let rect = if from == line.range.start && to == line.range.end {
+                line.rect
+            } else {
+                (from..to).fold(Rect::NOTHING, |r, i| r.union(self.rects[i as usize]))
+            };
             // Full line height, so a line's highlight is even whatever its letters are.
             rect.is_positive().then(|| {
                 let upright = Rect::from_x_y_ranges(rect.x_range(), line.rect.y_range());

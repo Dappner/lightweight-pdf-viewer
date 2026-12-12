@@ -131,6 +131,8 @@ impl PageLayout {
 pub struct DocLayout {
     /// Page sizes in PDF points.
     sizes: Vec<Vec2>,
+    /// Only allocated for long documents. Estimates reserve space for unseen pages.
+    estimated: Vec<bool>,
     mode: PageLayout,
     /// `tops[r]` is the summed height (PDF points) of all rows before row `r`.
     tops: Vec<f32>,
@@ -140,9 +142,40 @@ pub struct DocLayout {
 impl DocLayout {
     pub fn new(sizes: Vec<Vec2>, mode: PageLayout) -> Self {
         let max_width = sizes.iter().map(|s| s.x).fold(1.0, f32::max);
-        let mut layout = Self { sizes, mode, tops: Vec::new(), max_width };
+        let mut layout = Self { sizes, estimated: Vec::new(), mode, tops: Vec::new(), max_width };
         layout.set_mode(mode);
         layout
+    }
+
+    pub fn from_prefix(count: usize, mut sizes: Vec<Vec2>, mode: PageLayout) -> Self {
+        let known = sizes.len();
+        if known == count {
+            return Self::new(sizes, mode);
+        }
+        // Prefer the last measured page over a possibly unusual cover.
+        sizes.resize(count, sizes[known - 1]);
+        let mut layout = Self::new(sizes, mode);
+        layout.estimated = vec![true; count];
+        layout.estimated[..known].fill(false);
+        layout
+    }
+
+    pub fn estimated(&self, page: usize) -> bool {
+        self.estimated.get(page).copied().unwrap_or(false)
+    }
+
+    /// Most PDFs have uniform pages. Confirming the estimate needs no reflow.
+    pub fn measure(&mut self, page: usize, size: Vec2) -> bool {
+        if !self.estimated(page) {
+            return false;
+        }
+        self.estimated[page] = false;
+        let previous = std::mem::replace(&mut self.sizes[page], size);
+        self.max_width = self.max_width.max(size.x);
+        if previous.y != size.y {
+            self.set_mode(self.mode);
+        }
+        previous != size
     }
 
     pub fn mode(&self) -> PageLayout {
@@ -271,6 +304,26 @@ mod tests {
     use super::*;
 
     const LETTER: Vec2 = vec2(612.0, 792.0);
+
+    #[test]
+    fn out_of_order_measurements_converge_to_the_exact_layout() {
+        let sizes = vec![vec2(300.0, 500.0), LETTER, vec2(792.0, 612.0), LETTER, vec2(450.0, 900.0)];
+        for mode in [PageLayout::Single, PageLayout::TwoPages, PageLayout::Book] {
+            let mut layout = DocLayout::from_prefix(sizes.len(), sizes[..2].to_vec(), mode);
+            assert_eq!(layout.page_size(4), LETTER);
+            assert!(!layout.estimated(1));
+            for page in [4, 2, 3] {
+                assert!(layout.estimated(page));
+                layout.measure(page, sizes[page]);
+                assert!(!layout.estimated(page));
+            }
+            let exact = DocLayout::new(sizes.clone(), mode);
+            assert_eq!(layout.content_size(1.25, 800.0), exact.content_size(1.25, 800.0));
+            for page in 0..sizes.len() {
+                assert_eq!(layout.page_rect(page, 1.25, 2000.0), exact.page_rect(page, 1.25, 2000.0));
+            }
+        }
+    }
 
     #[test]
     fn single_pages_turn_on_top_of_all() {

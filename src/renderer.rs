@@ -32,6 +32,11 @@ pub const TILE: u32 = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Key {
+    /// Resolve a placeholder before requesting this page's tiles.
+    Size {
+        doc: DocId,
+        page: u32,
+    },
     /// `scale` is physical pixels per PDF point, in 1/256 steps (see [`scale_key`]).
     Tile {
         doc: DocId,
@@ -55,13 +60,13 @@ pub enum Key {
 impl Key {
     pub fn doc(&self) -> DocId {
         match *self {
-            Key::Tile { doc, .. } | Key::Thumb { doc, .. } | Key::Links { doc, .. } => doc,
+            Key::Size { doc, .. } | Key::Tile { doc, .. } | Key::Thumb { doc, .. } | Key::Links { doc, .. } => doc,
         }
     }
 
     fn page(&self) -> u32 {
         match *self {
-            Key::Tile { page, .. } | Key::Thumb { page, .. } | Key::Links { page, .. } => page,
+            Key::Size { page, .. } | Key::Tile { page, .. } | Key::Thumb { page, .. } | Key::Links { page, .. } => page,
         }
     }
 }
@@ -104,6 +109,7 @@ pub fn thumb_height(size: Vec2, width: u32) -> u32 {
 }
 
 /// A page placed inside a snapshot bitmap, in snapshot pixels.
+#[derive(PartialEq, Eq)]
 pub struct SnapshotPage {
     pub page: u32,
     pub x: i32,
@@ -112,22 +118,29 @@ pub struct SnapshotPage {
     pub height: i32,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct SnapshotJob {
     pub doc: DocId,
     pub size: [u32; 2],
     pub pages: Vec<SnapshotPage>,
 }
 
-/// QOI-compressed RGBA viewport image, kept while the tab is in the background.
+/// QOI-compressed RGBA viewport image and the exact placement used to draw it.
 pub struct Snapshot {
-    pub size: [u32; 2],
+    pub job: Arc<SnapshotJob>,
     pub qoi: Vec<u8>,
 }
 
 pub enum Output {
     Opened {
         doc: DocId,
-        result: Result<Vec<Vec2>, String>,
+        /// Total count and the measured prefix.
+        result: Result<(usize, Vec<Vec2>), String>,
+    },
+    Size {
+        doc: DocId,
+        page: u32,
+        size: Vec2,
     },
     Image {
         key: Key,
@@ -137,8 +150,8 @@ pub enum Output {
     Failed(Key),
     /// `None` if the viewport could not be drawn.
     Snapshot {
-        doc: DocId,
-        snapshot: Option<Snapshot>,
+        job: Arc<SnapshotJob>,
+        qoi: Option<Vec<u8>>,
     },
     Links {
         doc: DocId,
@@ -165,23 +178,39 @@ pub enum Pixels {
 
 impl Pixels {
     fn tile(rgba: Vec<Color32>) -> Self {
-        if cfg!(target_os = "linux")
-            && let Some(&color) = rgba.first()
-            && rgba.iter().all(|&pixel| pixel == color)
-        {
-            return Pixels::Solid(color);
+        Self::compact(rgba.chunks(TILE as usize), rgba.len()).unwrap_or(Pixels::Rgba(rgba))
+    }
+
+    fn from_strip(strip: &[Color32], stride: usize, x: usize, width: usize) -> Self {
+        let rows = strip.chunks_exact(stride).map(|row| &row[x..x + width]);
+        let len = rows.len() * width;
+        Self::compact(rows.clone(), len).unwrap_or_else(|| {
+            let mut rgba = Vec::with_capacity(len);
+            for row in rows {
+                rgba.extend_from_slice(row);
+            }
+            Pixels::Rgba(rgba)
+        })
+    }
+
+    // Test uniformity one row at a time so text pages can stop at the first line.
+    // The bitwise fold lets LLVM compare many pixels per instruction.
+    fn compact<'a>(rows: impl Iterator<Item = &'a [Color32]> + Clone, len: usize) -> Option<Self> {
+        let &color = rows.clone().next()?.first()?;
+        if rows.clone().all(|row| row.iter().fold(true, |same, &p| same & (p == color))) {
+            return Some(Self::Solid(color));
         }
-        grey::to_grey(&rgba).map_or(Pixels::Rgba(rgba), Pixels::Grey)
+        grey::grey_rows(rows, len).map(Self::Grey)
     }
 }
 
 impl Output {
-    fn doc(&self) -> DocId {
+    pub fn doc(&self) -> DocId {
         match self {
-            Self::Opened { doc, .. }
-            | Self::Snapshot { doc, .. }
-            | Self::Links { doc, .. }
-            | Self::Outline { doc, .. } => *doc,
+            Self::Snapshot { job, .. } => job.doc,
+            Self::Opened { doc, .. } | Self::Size { doc, .. } | Self::Links { doc, .. } | Self::Outline { doc, .. } => {
+                *doc
+            }
             Self::Image { key, .. } | Self::Failed(key) => key.doc(),
         }
     }
@@ -190,6 +219,7 @@ impl Output {
     fn key(&self) -> Option<Key> {
         match *self {
             Output::Image { key, .. } | Output::Failed(key) => Some(key),
+            Output::Size { doc, page, .. } => Some(Key::Size { doc, page }),
             Output::Links { doc, page, .. } => Some(Key::Links { doc, page }),
             _ => None,
         }
@@ -198,7 +228,7 @@ impl Output {
 
 enum Control {
     Open(DocId),
-    Snapshot(SnapshotJob),
+    Snapshot(Arc<SnapshotJob>),
     Outline(DocId),
 }
 
@@ -245,6 +275,8 @@ struct Queue {
     /// Everything the UI wanted in its latest frame, in flight or not. A batch skips keys
     /// that have left it, such as tiles of a tab switched away from mid-page.
     current: HashSet<Key>,
+    /// Scratch membership for results awaiting UI delivery.
+    finished: HashSet<Key>,
     /// Keys being worked on by any thread.
     busy: HashSet<Key>,
     done: Vec<Output>,
@@ -259,7 +291,7 @@ impl Queue {
     /// use. Snapshots go before tiles, so flipping quickly between tabs would otherwise pile
     /// up one per switch, each a full viewport render, and hold back the tiles of the tab
     /// shown (a second of them after 40 flips between two dense documents).
-    fn queue_snapshot(&mut self, job: SnapshotJob) {
+    fn queue_snapshot(&mut self, job: Arc<SnapshotJob>) {
         self.control.retain(|c| !matches!(c, Control::Snapshot(queued) if queued.doc == job.doc));
         self.control.push_back(Control::Snapshot(job));
     }
@@ -319,7 +351,7 @@ impl Renderer {
     }
 
     /// Renders a snapshot of a tab's viewport, replacing one of the same tab still queued.
-    pub fn snapshot(&self, job: SnapshotJob) {
+    pub fn snapshot(&self, job: Arc<SnapshotJob>) {
         self.with_queue(|q| q.queue_snapshot(job));
     }
 
@@ -335,14 +367,27 @@ impl Renderer {
 
     /// Replaces the render queue. Keys already in flight, or finished but not yet taken,
     /// are skipped so nothing is rendered twice.
-    pub fn set_wanted(&self, mut wanted: Vec<Key>) {
-        self.with_queue(|q| {
-            q.current.clear();
-            q.current.extend(wanted.iter().copied());
-            let finished: HashSet<Key> = q.done.iter().filter_map(Output::key).collect();
-            wanted.retain(|k| !q.busy.contains(k) && !finished.contains(k));
-            q.wanted = wanted.into();
-        });
+    pub fn set_wanted(&self, wanted: &[Key]) {
+        let (lock, cvar) = &*self.shared;
+        let mut q = lock.lock().unwrap();
+        let Queue { current, finished, busy, done, wanted: queued, .. } = &mut *q;
+        current.clear();
+        finished.clear();
+        finished.extend(done.iter().filter_map(Output::key));
+        queued.clear();
+        for key in wanted {
+            // Both the sidebar and the canvas can request the same page size. Keep all
+            // requested keys current, including those already in flight or delivered.
+            if current.insert(*key) && !busy.contains(key) && !finished.contains(key) {
+                queued.push_back(*key);
+            }
+        }
+        let wake = !queued.is_empty();
+        drop(q);
+        // An idle UI frame must not wake the workers and extend their buffer lifetime.
+        if wake {
+            cvar.notify_all();
+        }
     }
 }
 
@@ -356,6 +401,8 @@ struct OpenDoc {
 fn worker(shared: &(Mutex<Queue>, Condvar), ctx: &egui::Context, pages_per_open: usize) {
     // Least recently used first.
     let mut open: Vec<OpenDoc> = Vec::new();
+    // Reuse the raster buffer across rows and consecutive frames of a scroll.
+    let mut strip = Vec::new();
 
     loop {
         let (lock, cvar) = shared;
@@ -385,7 +432,15 @@ fn worker(shared: &(Mutex<Queue>, Condvar), ctx: &egui::Context, pages_per_open:
                         break (Work::Render(batch), path, q.open_limit.max(1));
                     }
                 }
-                q = cvar.wait(q).unwrap();
+                if strip.is_empty() {
+                    q = cvar.wait(q).unwrap();
+                } else {
+                    let (guard, timeout) = cvar.wait_timeout(q, std::time::Duration::from_millis(50)).unwrap();
+                    q = guard;
+                    if timeout.timed_out() {
+                        strip = Vec::new();
+                    }
+                }
             }
         };
 
@@ -422,13 +477,11 @@ fn worker(shared: &(Mutex<Queue>, Condvar), ctx: &egui::Context, pages_per_open:
                 pages
             };
             match (&current, work) {
-                (Ok(o), work) => run(&o.doc, doc_id, work, &out),
+                (Ok(o), work) => run(&o.doc, doc_id, work, &out, &mut strip),
                 (Err(err), Work::Control(Control::Open(doc))) => {
                     out.send(Output::Opened { doc, result: Err(err.clone()) })
                 }
-                (Err(_), Work::Control(Control::Snapshot(job))) => {
-                    out.send(Output::Snapshot { doc: job.doc, snapshot: None })
-                }
+                (Err(_), Work::Control(Control::Snapshot(job))) => out.send(Output::Snapshot { job, qoi: None }),
                 (Err(_), Work::Control(Control::Outline(doc))) => out.send(Output::Outline { doc, entries: vec![] }),
                 (Err(_), Work::Render(batch)) => batch.into_iter().for_each(|key| out.send(Output::Failed(key))),
             }
@@ -456,12 +509,20 @@ struct Delivery<'a> {
 
 impl Delivery<'_> {
     fn send(&self, output: Output) {
+        self.send_all(output.doc(), [output]);
+    }
+
+    /// A row is ready all at once. Publish it under one lock and wake its window once.
+    fn send_all(&self, doc: DocId, outputs: impl IntoIterator<Item = Output>) {
         let mut q = self.shared.0.lock().unwrap();
-        let viewport = q.viewports.get(&output.doc()).copied();
-        if let Some(key) = output.key() {
-            q.busy.remove(&key);
+        let viewport = q.viewports.get(&doc).copied();
+        for output in outputs {
+            debug_assert_eq!(output.doc(), doc);
+            if let Some(key) = output.key() {
+                q.busy.remove(&key);
+            }
+            q.done.push(output);
         }
-        q.done.push(output);
         drop(q);
         if let Some(viewport) = viewport {
             self.ctx.request_repaint_of(viewport);
@@ -474,23 +535,32 @@ impl Delivery<'_> {
     }
 }
 
-fn run(doc: &Document, doc_id: DocId, work: Work, out: &Delivery) {
+fn run(doc: &Document, doc_id: DocId, work: Work, out: &Delivery, strip: &mut Vec<Color32>) {
     match work {
         Work::Control(Control::Open(_)) => {
-            let sizes = (0..doc.page_count()).map(|i| doc.page(i).map_or(vec2(612.0, 792.0), |p| p.size())).collect();
-            out.send(Output::Opened { doc: doc_id, result: Ok(sizes) });
+            // CoreGraphics can walk the page tree from the start for each lookup.
+            // Poppler already has all sizes. Keep exact fit-to-width for short PDFs.
+            let count = doc.page_count();
+            let initial = if cfg!(target_os = "macos") && count > 128 { 8 } else { count };
+            let sizes = (0..initial).map(|i| doc.page(i).map_or(vec2(612.0, 792.0), |p| p.size())).collect();
+            out.send(Output::Opened { doc: doc_id, result: Ok((count as usize, sizes)) });
         }
         Work::Control(Control::Snapshot(job)) => {
-            out.send(Output::Snapshot { doc: job.doc, snapshot: render_snapshot(doc, &job) });
+            out.send(Output::Snapshot { qoi: render_snapshot(doc, &job), job });
         }
         Work::Control(Control::Outline(_)) => out.send(Output::Outline { doc: doc_id, entries: doc.outline() }),
         Work::Render(batch) => {
             let Some(page) = doc.page(batch[0].page()) else {
                 return batch.into_iter().for_each(|key| out.send(Output::Failed(key)));
             };
-            let mut keys = batch.into_iter().filter(|key| out.wanted(key)).peekable();
+            let mut keys = batch.into_iter().peekable();
             while let Some(key) = keys.next() {
+                // A peeked key may have become obsolete while drawing the previous strip.
+                if !out.wanted(&key) {
+                    continue;
+                }
                 match key {
+                    Key::Size { doc, page: index } => out.send(Output::Size { doc, page: index, size: page.size() }),
                     Key::Links { doc: d, page: p } => out.send(Output::Links {
                         doc: d,
                         page: p,
@@ -504,12 +574,12 @@ fn run(doc: &Document, doc_id: DocId, work: Work, out: &Delivery) {
                     Key::Tile { .. } => {
                         // The view lists tiles row by row, left to right.
                         let mut run = vec![key];
-                        while let Some(next) = keys.next_if(|k| next_in_row(run[run.len() - 1], *k)) {
+                        while let Some(next) = keys.next_if(|k| next_in_row(run[run.len() - 1], *k) && out.wanted(k)) {
                             run.push(next);
                         }
-                        match render_tiles(&page, &run) {
-                            Some(tiles) => tiles.into_iter().for_each(|t| out.send(t)),
-                            None => run.into_iter().for_each(|key| out.send(Output::Failed(key))),
+                        match render_tiles(&page, &run, strip) {
+                            Some(tiles) => out.send_all(doc_id, tiles),
+                            None => out.send_all(doc_id, run.into_iter().map(Output::Failed)),
                         }
                     }
                 }
@@ -530,7 +600,7 @@ fn next_in_row(prev: Key, next: Key) -> bool {
 /// Renders a run of adjacent tiles in a row (see [`next_in_row`]) with one draw, sliced into
 /// tiles. CoreGraphics walks the whole page's content however small the clip, so a draw per
 /// tile cost 1.6-2.8x as much per page (`cargo bench --bench render_spike`).
-fn render_tiles(page: &Page, run: &[Key]) -> Option<Vec<Output>> {
+fn render_tiles(page: &Page, run: &[Key], strip: &mut Vec<Color32>) -> Option<Vec<Output>> {
     let (Key::Tile { scale, tx, ty, .. }, Some(&Key::Tile { tx: last, .. })) = (run[0], run.last()) else {
         return None;
     };
@@ -538,25 +608,33 @@ fn render_tiles(page: &Page, run: &[Key]) -> Option<Vec<Output>> {
     let origin = [tx * TILE, ty * TILE];
     let w = ((last + 1) * TILE).min(page_px[0]).checked_sub(origin[0])?;
     let h = TILE.min(page_px[1].checked_sub(origin[1])?);
-    let mut strip: Vec<Color32> = bytemuck::allocation::zeroed_vec((w * h) as usize);
-    Bitmap::new(bytemuck::cast_slice_mut(&mut strip), w, h)?.draw(
+    let len = (w * h) as usize;
+    // A single tile may become the texture itself. Never transfer a wider strip's
+    // allocation to it, even if the visible slice would fit.
+    let mut single = Vec::new();
+    let strip = if run.len() == 1 { &mut single } else { strip };
+    if strip.len() < len {
+        // Release the previous allocation before requesting a larger one.
+        drop(std::mem::take(strip));
+        *strip = bytemuck::allocation::zeroed_vec(len);
+    }
+    // Every pixel lies inside the page. All engines paint the entire clip, including
+    // the white background, so a reused strip does not need clearing.
+    Bitmap::new(bytemuck::cast_slice_mut(&mut strip[..len]), w, h)?.draw(
         page,
         [page_px[0] as f64, page_px[1] as f64],
         [-(origin[0] as f64), -(origin[1] as f64)],
     )?;
     let [w, h] = [w as usize, h as usize];
     if let [key] = *run {
-        return Some(vec![Output::Image { key, size: [w, h], pixels: Pixels::tile(strip) }]);
+        return Some(vec![Output::Image { key, size: [w, h], pixels: Pixels::tile(single) }]);
     }
     let tile = TILE as usize;
     let tiles = run.iter().enumerate().map(|(i, &key)| {
         let x = i * tile;
         let tw = tile.min(w - x);
-        let mut pixels = Vec::with_capacity(tw * h);
-        for row in strip.chunks_exact(w) {
-            pixels.extend_from_slice(&row[x..x + tw]);
-        }
-        Output::Image { key, size: [tw, h], pixels: Pixels::tile(pixels) }
+        let pixels = Pixels::from_strip(&strip[..len], w, x, tw);
+        Output::Image { key, size: [tw, h], pixels }
     });
     Some(tiles.collect())
 }
@@ -572,7 +650,7 @@ fn render_thumb(page: &Page, key: Key, width: u32) -> Option<Output> {
 // switched to by its duration: ~1.9 ms for a 1512x945 snapshot (measured on x86 Linux;
 // likely less on M-series). Low priority; if it shows in the "cycle all tabs" numbers,
 // encode on a short-lived thread instead.
-fn render_snapshot(doc: &Document, job: &SnapshotJob) -> Option<Snapshot> {
+fn render_snapshot(doc: &Document, job: &SnapshotJob) -> Option<Vec<u8>> {
     let [w, h] = job.size;
     let mut rgba = vec![0u8; (w * h * 4) as usize];
     {
@@ -586,12 +664,43 @@ fn render_snapshot(doc: &Document, job: &SnapshotJob) -> Option<Snapshot> {
     // The encoder allocates for the worst case (5 bytes a pixel, more than uncompressed);
     // snapshots are kept for as long as their tab is in the background.
     qoi.shrink_to_fit();
-    Some(Snapshot { size: job.size, qoi })
+    Some(qoi)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wanted_queue_reuses_storage_and_replaces_stale_work() {
+        let renderer = Renderer { shared: Arc::new((Mutex::new(Queue::default()), Condvar::new())) };
+        let key = |page| Key::Thumb { doc: 1, page, width: 100 };
+        {
+            let mut q = renderer.shared.0.lock().unwrap();
+            q.busy.insert(key(1));
+            q.done.push(Output::Failed(key(2)));
+        }
+        renderer.set_wanted(&[key(0), key(1), key(2), key(0), key(3)]);
+        let capacity = {
+            let q = renderer.shared.0.lock().unwrap();
+            assert_eq!(q.wanted.iter().copied().collect::<Vec<_>>(), [key(0), key(3)]);
+            assert_eq!(q.current.len(), 4);
+            q.wanted.capacity()
+        };
+        renderer.set_wanted(&[key(3), key(0)]);
+        {
+            let q = renderer.shared.0.lock().unwrap();
+            assert_eq!(q.wanted.iter().copied().collect::<Vec<_>>(), [key(3), key(0)]);
+            assert!(!q.current.contains(&key(1)));
+            assert_eq!(q.wanted.capacity(), capacity);
+        }
+        renderer.set_wanted(&[]);
+        let q = renderer.shared.0.lock().unwrap();
+        assert!(q.current.is_empty());
+        assert!(q.wanted.is_empty());
+        assert_eq!(q.wanted.capacity(), capacity);
+        assert!(q.busy.contains(&key(1)));
+    }
 
     #[test]
     fn in_flight_results_wake_only_the_documents_current_window() {
@@ -608,7 +717,8 @@ mod tests {
         delivery.send(result());
         // A job started in the first window finishes after its tab was detached.
         renderer.set_viewport(1, second);
-        delivery.send(result());
+        delivery.send_all(1, [result(), result()]);
+        assert_eq!(renderer.take_done().len(), 3);
         renderer.forget(1);
         delivery.send(result());
         assert_eq!(*requests.lock().unwrap(), [first, second]);
@@ -622,6 +732,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn strip_tiles_preserve_pixels_across_vector_and_row_boundaries() {
+        for width in [1, 15, 16, 17, 31, 32, 33, 511, 512] {
+            let stride = width + 5;
+            let mut strip = vec![Color32::RED; stride * 3];
+            let tile = |strip: &[Color32]| Pixels::from_strip(strip, stride, 3, width);
+            for row in strip.chunks_exact_mut(stride) {
+                row[3..3 + width].fill(Color32::BLUE);
+            }
+            assert!(matches!(tile(&strip), Pixels::Solid(Color32::BLUE)));
+            let mut expected: Vec<_> = (0..width * 3).map(|i| Color32::from_gray(i as u8)).collect();
+            for (row, src) in strip.chunks_exact_mut(stride).zip(expected.chunks_exact(width)) {
+                row[3..3 + width].copy_from_slice(src);
+            }
+            let Pixels::Grey(bytes) = tile(&strip) else { panic!("expected grey") };
+            assert_eq!(bytes, expected.iter().map(Color32::r).collect::<Vec<_>>());
+            for odd in [Color32::RED, Color32::from_rgba_premultiplied(1, 1, 1, 254)] {
+                strip[2 * stride + 3 + width - 1] = odd;
+                *expected.last_mut().unwrap() = odd;
+                let Pixels::Rgba(pixels) = tile(&strip) else { panic!("expected RGBA") };
+                assert_eq!(pixels, expected);
+            }
+        }
+    }
+
     fn write_png(path: &str, rgba: &[u8], w: u32, h: u32) {
         let mut enc = png::Encoder::new(std::fs::File::create(path).unwrap(), w, h);
         enc.set_color(png::ColorType::Rgba);
@@ -630,7 +765,7 @@ mod tests {
 
     #[test]
     fn a_tab_has_at_most_one_snapshot_queued() {
-        let job = |doc| SnapshotJob { doc, size: [1, 1], pages: vec![] };
+        let job = |doc| Arc::new(SnapshotJob { doc, size: [1, 1], pages: vec![] });
         let mut q = Queue::default();
         q.control.push_back(Control::Open(1));
         // Flipping between two tabs: each switch snapshots the one left.
@@ -650,6 +785,25 @@ mod tests {
             })
             .collect();
         assert_eq!(queued, ["open", "snapshot 1", "snapshot 2", "outline"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recycled_strip_is_fully_painted_even_under_transparent_images() {
+        let path = std::env::temp_dir().join(format!("lightweight-pdf-strip-{}.png", std::process::id()));
+        write_png(path.to_str().unwrap(), &[0; 513 * 3 * 4], 513, 3);
+        let doc = Document::open(&path, &Rotations::default()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let page = doc.page(0).unwrap();
+        let row = [0, 1].map(|tx| Key::Tile { doc: 1, page: 0, scale: scale_key(1.0), tx, ty: 0 });
+        let mut strip = vec![Color32::RED; 1024 * 4];
+        let ptr = strip.as_ptr();
+        let tiles = render_tiles(&page, &row, &mut strip).unwrap();
+        assert_eq!(strip.as_ptr(), ptr);
+        assert_eq!(tiles.len(), 2);
+        for tile in tiles {
+            assert!(matches!(tile, Output::Image { pixels: Pixels::Solid(Color32::WHITE), .. }));
+        }
     }
 
     /// An already opened image supplies its first render without reopening its file.
@@ -674,7 +828,7 @@ mod tests {
         assert!(matches!(&wait(&renderer)[0], Output::Opened { result: Ok(_), .. }));
         // The decode is now independent of the original file. Reopening would fail.
         std::fs::remove_file(path).unwrap();
-        renderer.set_wanted(vec![Key::Tile { doc: 1, page: 0, scale: 256, tx: 0, ty: 0 }]);
+        renderer.set_wanted(&[Key::Tile { doc: 1, page: 0, scale: 256, tx: 0, ty: 0 }]);
         assert!(matches!(&wait(&renderer)[0], Output::Image { .. }));
     }
 
@@ -706,15 +860,17 @@ mod tests {
 
         let tile = |scale, tx, ty| Key::Tile { doc: 0, page: 1, scale: scale_key(scale), tx, ty };
         let row = [tile(2.0, 0, 1), tile(2.0, 1, 1), tile(2.0, 2, 1)];
-        let mut images = render_tiles(&page, &[tile(0.8, 0, 0)]).expect("render tile");
-        images.extend(render_tiles(&page, &row).expect("render row"));
+        let mut images = render_tiles(&page, &[tile(0.8, 0, 0)], &mut Vec::new()).expect("render tile");
+        // Poison a larger recycled buffer to catch stale pixels and incorrect slicing.
+        let mut scratch = vec![Color32::RED; 4 * TILE as usize * TILE as usize];
+        images.extend(render_tiles(&page, &row, &mut scratch).expect("render row"));
         images.push(render_thumb(&page, Key::Thumb { doc: 0, page: 1, width: 108 }, 108).expect("render thumb"));
         for image in images {
             let Output::Image { key, size, pixels } = image else { panic!("not an image") };
             let pixels = rgba(pixels, size);
             if row.contains(&key)
                 && let Some(Output::Image { pixels: alone, .. }) =
-                    render_tiles(&page, &[key]).and_then(|t| t.into_iter().next())
+                    render_tiles(&page, &[key], &mut Vec::new()).and_then(|t| t.into_iter().next())
             {
                 let alone = rgba(alone, size);
                 // Image resampling rounds differently by a level, and a lone tile's clip can
@@ -728,7 +884,7 @@ mod tests {
             let rgba: &[u8] = bytemuck::cast_slice(&pixels);
             let name = match key {
                 Key::Tile { scale, tx, ty, .. } => format!("tile_{scale}_{tx}_{ty}"),
-                Key::Thumb { .. } | Key::Links { .. } => "thumb".into(),
+                Key::Size { .. } | Key::Thumb { .. } | Key::Links { .. } => "thumb".into(),
             };
             write_png(&format!("{out}/{name}.png"), rgba, size[0] as u32, size[1] as u32);
         }
@@ -741,7 +897,8 @@ mod tests {
                 SnapshotPage { page: 1, x: 20, y: 244, width: 576, height: 432 },
             ],
         };
-        let Some(Snapshot { size, qoi }) = render_snapshot(&document, &job) else { panic!("snapshot") };
+        let size = job.size;
+        let Some(qoi) = render_snapshot(&document, &job) else { panic!("snapshot") };
         let (_, rgba) = qoi::decode_to_vec(&qoi).unwrap();
         println!("snapshot qoi {} KB (raw {} KB)", qoi.len() / 1024, rgba.len() / 1024);
         write_png(&format!("{out}/snapshot.png"), &rgba, size[0], size[1]);

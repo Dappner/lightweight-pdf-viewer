@@ -440,6 +440,22 @@ fn main() {
     println!("\nscrolling the active document page by page");
     scroll_through(&mut h, &rounds);
     breakdown("after scrolling");
+    // Let in-flight prefetch finish, then simulate a reader pausing on this page.
+    h.idle(Duration::from_millis(250));
+    let before = h.stats();
+    h.idle(Duration::from_secs(6));
+    let after = h.stats();
+    h.check(after.ready && after.current_page == before.current_page, || "idle trim lost the visible page".into());
+    let start = Instant::now();
+    h.press(Key::PageUp, Modifiers::NONE);
+    h.wait(|s| s.ready);
+    println!(
+        "  idle textures {:.1} -> {:.1} MB, {} renders while idle, page up sharp in {:.1} ms",
+        mb(before.texture_bytes),
+        mb(after.texture_bytes),
+        after.rendered - before.rendered,
+        start.elapsed().as_secs_f64() * 1000.0
+    );
 
     // Every visible page's text is read to highlight it: the cost of a selection on screen.
     println!("\nscrolling page by page with everything selected (⌘A)");
@@ -448,7 +464,7 @@ fn main() {
     h.press(Key::Escape, Modifiers::NONE);
     h.frame();
 
-    println!("\nzoom (includes the 150 ms settle delay before re-rendering)");
+    println!("\nkeyboard zoom (includes the settle delay before re-rendering)");
     h.begin_phase();
     let mut zooms = Vec::new();
     for _ in 0..3 {
@@ -471,7 +487,7 @@ fn main() {
     }
 
     println!("\nbackground (unfocused windows retain their pages)");
-    background(&mut h);
+    background(&mut h, preset);
 
     if files.len() > 1 {
         two_windows(&mut h, &rounds, preset);
@@ -665,20 +681,24 @@ fn search(h: &mut Harness, files: &[PathBuf]) {
 }
 
 /// Checks that an unfocused window retains its rendered pages.
-fn background(h: &mut Harness) {
+fn background(h: &mut Harness, preset: Memory) {
     h.begin_phase();
     let textures = h.stats().texture_bytes;
     h.focused = false;
     h.idle(Duration::from_secs(12));
     let s = h.stats();
     println!("  textures {:.1} -> {:.1} MB   footprint {:.1} MB", mb(textures), mb(s.texture_bytes), footprint_mb());
-    h.check(s.ready && s.texture_bytes >= textures, || "unfocused window lost its pages".into());
+    let can_trim = preset != Memory::Fast && textures > preset.tuning().texture_budget / 2;
+    h.check(s.ready && s.texture_bytes > 0 && (can_trim || s.texture_bytes >= textures), || {
+        "unfocused window lost its pages".into()
+    });
     h.end_phase();
 
     h.focused = true;
     let t = Instant::now();
     h.frame();
     let covered = h.stats().snapshot_shown || h.stats().ready;
+    h.check(h.stats().ready, || "refocus needed a redraw of the visible tiles".into());
     let sharp = h.wait(|s| s.ready).map(|_| t.elapsed());
     println!("  refocus: covered {covered}, to sharp {} ms", ms(sharp));
 }

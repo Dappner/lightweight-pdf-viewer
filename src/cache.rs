@@ -26,6 +26,9 @@ pub struct TextureCache {
     frame: u64,
     /// The window drawing now, by serial.
     window: u64,
+    previous_frame: u64,
+    changed: bool,
+    trim_at: Option<f64>,
     /// The latest frame of each open window, as (window serial, frame). An entry that window
     /// used in that frame is what it shows. A handful of windows at most, so a list.
     latest: Vec<(u64, u64)>,
@@ -36,17 +39,30 @@ impl TextureCache {
     pub const ENTRY_BYTES: usize = size_of::<(Key, Entry)>();
 
     pub fn new(budget: usize) -> Self {
-        Self { entries: HashMap::default(), bytes: 0, budget, frame: 0, window: 0, latest: Vec::new() }
+        Self {
+            entries: HashMap::default(),
+            bytes: 0,
+            budget,
+            frame: 0,
+            window: 0,
+            previous_frame: 0,
+            changed: false,
+            trim_at: None,
+            latest: Vec::new(),
+        }
     }
 
     /// Starts a frame of the window with this serial, replacing what it last showed.
     pub fn begin_frame(&mut self, window: u64) {
         self.frame += 1;
         self.window = window;
-        match self.latest.iter_mut().find(|(w, _)| *w == window) {
-            Some(latest) => latest.1 = self.frame,
-            None => self.latest.push((window, self.frame)),
-        }
+        self.previous_frame = match self.latest.iter_mut().find(|(w, _)| *w == window) {
+            Some(latest) => std::mem::replace(&mut latest.1, self.frame),
+            None => {
+                self.latest.push((window, self.frame));
+                0
+            }
+        };
     }
 
     /// Stops protecting what a closed window showed.
@@ -58,6 +74,7 @@ impl TextureCache {
     }
 
     pub fn set_budget(&mut self, budget: usize) {
+        self.changed |= self.budget != budget;
         self.budget = budget;
     }
 
@@ -72,8 +89,14 @@ impl TextureCache {
         // One hash lookup per tile per frame: what a window shows is recorded on the entry
         // rather than in a set per window.
         match entry.used_by.iter_mut().find(|(w, _)| *w == self.window) {
-            Some(used) => used.1 = self.frame,
-            None => entry.used_by.push((self.window, self.frame)),
+            Some(used) => {
+                self.changed |= used.1 != self.previous_frame && used.1 != self.frame;
+                used.1 = self.frame;
+            }
+            None => {
+                self.changed = true;
+                entry.used_by.push((self.window, self.frame));
+            }
         }
         Some(entry.texture.image())
     }
@@ -88,6 +111,7 @@ impl TextureCache {
     }
 
     pub fn insert(&mut self, key: Key, texture: Texture, bytes: usize) {
+        self.changed = true;
         let entry = Entry { texture, bytes, last_used: self.frame, used_by: Vec::new() };
         self.bytes += bytes;
         if let Some(old) = self.entries.insert(key, entry) {
@@ -110,11 +134,31 @@ impl TextureCache {
         self.retain(|k| k.doc() != doc);
     }
 
+    /// After five seconds without using a new tile, trim once. Redrawing the
+    /// same viewport (caret, mouse motion) shouldn't keep old pages resident.
+    /// Return the next wakeup and the target for this frame only.
+    pub fn idle_target(&mut self, now: f64, enabled: bool) -> (Option<f64>, usize) {
+        let changed = std::mem::take(&mut self.changed);
+        if !enabled || self.bytes <= self.budget / 2 {
+            self.trim_at = None;
+        } else if changed {
+            self.trim_at = Some(now + 5.0);
+        }
+        if let Some(deadline) = self.trim_at {
+            if now >= deadline {
+                self.trim_at = None;
+                return (None, self.budget / 2);
+            }
+            return (Some(deadline - now), self.budget);
+        }
+        (None, self.budget)
+    }
+
     /// Evicts down to the budget, sparing what each window showed in its latest frame and
     /// the `awaited` keys it asked for then; returns the documents that lost entries.
-    pub fn trim(&mut self, awaited: &HashSet<Key>) -> Vec<DocId> {
+    pub fn trim(&mut self, target: usize, awaited: &HashSet<Key>) -> Vec<DocId> {
         let mut evicted = Vec::new();
-        if self.bytes <= self.budget {
+        if self.bytes <= target {
             return evicted;
         }
         // Pairs from frames a window has since redrawn no longer protect anything.
@@ -128,7 +172,7 @@ impl TextureCache {
         }
         candidates.sort_unstable_by_key(|(used, _)| *used);
         for (_, key) in candidates {
-            if self.bytes <= self.budget {
+            if self.bytes <= target {
                 break;
             }
             if let Some(e) = self.entries.remove(&key) {
@@ -159,6 +203,38 @@ mod tests {
         cache.insert(key, Texture::Egui(texture), 1);
     }
 
+    #[test]
+    fn idle_trim_protects_both_windows_and_pending_tiles_then_allows_growth() {
+        let ctx = Context::default();
+        let mut cache = TextureCache::new(6);
+        cache.begin_frame(1);
+        for p in 0..5 {
+            insert(&mut cache, &ctx, tile(1, p));
+        }
+        cache.get(&tile(1, 4));
+        cache.begin_frame(2);
+        insert(&mut cache, &ctx, tile(2, 0));
+        cache.get(&tile(2, 0));
+        assert_eq!(cache.idle_target(0.0, true), (Some(5.0), 6));
+        cache.begin_frame(1);
+        cache.get(&tile(1, 4));
+        assert_eq!(cache.idle_target(4.0, true), (Some(1.0), 6));
+        cache.begin_frame(1);
+        cache.get(&tile(1, 3));
+        assert_eq!(cache.idle_target(4.5, true), (Some(5.0), 6));
+        let (delay, target) = cache.idle_target(9.5, true);
+        assert_eq!((delay, target), (None, 3));
+        cache.trim(target, &HashSet::from_iter([tile(1, 0)]));
+        assert_eq!(cache.bytes(), 3);
+        for key in [tile(1, 0), tile(1, 3), tile(2, 0)] {
+            assert!(cache.contains(&key));
+        }
+        assert_eq!(cache.idle_target(10.0, true), (None, 6));
+        insert(&mut cache, &ctx, tile(1, 1));
+        assert_eq!(cache.idle_target(11.0, true), (Some(5.0), 6));
+        assert_eq!(cache.idle_target(17.0, false), (None, 6));
+    }
+
     /// A window that stops drawing keeps what it shows, but no longer stops other windows'
     /// old tiles from being evicted.
     #[test]
@@ -174,7 +250,7 @@ mod tests {
             cache.begin_frame(2);
             insert(&mut cache, &ctx, tile(2, page));
             cache.get(&tile(2, page));
-            cache.trim(&HashSet::default());
+            cache.trim(cache.budget(), &HashSet::default());
             assert!(cache.bytes() <= 3, "{} bytes over a budget of 3 at page {page}", cache.bytes());
         }
         assert!(cache.contains(&tile(1, 0)), "idle window's tile was evicted");
@@ -182,7 +258,7 @@ mod tests {
 
         cache.forget_window(1);
         cache.set_budget(1);
-        cache.trim(&HashSet::default());
+        cache.trim(cache.budget(), &HashSet::default());
         assert!(!cache.contains(&tile(1, 0)), "closed window's tile is still protected");
         assert!(cache.contains(&tile(2, 9)));
     }
@@ -204,13 +280,13 @@ mod tests {
 
         // The awaited tile arrives during window 1's frame.
         insert(&mut cache, &ctx, tile(2, 1));
-        cache.trim(&awaited);
+        cache.trim(cache.budget(), &awaited);
         assert!(cache.contains(&tile(2, 1)), "awaited tile was evicted before its window drew it");
 
         // Window 2 draws it; its request is no longer outstanding.
         cache.begin_frame(2);
         cache.get(&tile(2, 1));
-        cache.trim(&HashSet::default());
+        cache.trim(cache.budget(), &HashSet::default());
         assert!(cache.contains(&tile(2, 1)));
         assert!(!cache.contains(&tile(2, 0)), "tile window 2 no longer shows was kept");
     }

@@ -125,6 +125,20 @@ fn select_all_copies_every_page() {
     let _ = std::fs::remove_file(path);
 }
 
+#[test]
+fn whole_page_copy_then_word_selection_upgrades_the_cached_layer() {
+    let mut h = Harness::new();
+    let path = opened(&mut h, "upgrade-lines", &["Selected words here"]);
+    h.key(Key::A, Modifiers::COMMAND);
+    h.wait("line bounds", |s| s.text_bytes > 0);
+    let compact = h.app.stats().text_bytes;
+    assert_eq!(h.copy().trim(), "Selected words here");
+    h.clicks(pos2(500.0, 500.0), 2);
+    assert_eq!(h.copy_once_selected(), "here");
+    assert!(h.app.stats().text_bytes > compact);
+    std::fs::remove_file(path).unwrap();
+}
+
 /// A drag over a page whose text hasn't been read yet (no hover first) still selects once the
 /// text arrives, though the press is over by then.
 #[test]

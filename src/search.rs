@@ -34,7 +34,7 @@
 //! doesn't read them again. When the app sleeps ([`Search::sleep`]), nothing restarts a
 //! worker until you use the find bar again.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
@@ -57,6 +57,7 @@ const GEOMETRY_BATCH: u32 = 128;
 const MATCH_CHUNK: usize = 256;
 /// Seconds after the last keystroke before the query is searched for.
 const DEBOUNCE: f64 = 0.1;
+const CACHED_DEBOUNCE: f64 = 0.025;
 
 /// A match: the `index`th on `page`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +119,7 @@ struct Inbox {
     scanned: u32,
     with_text: u32,
     cache_bytes: usize,
+    fully_cached: bool,
     /// Pages read from the disk index and extracted with PDFKit since the UI last took them.
     loaded: u32,
     extracted: u32,
@@ -463,11 +465,18 @@ impl Search {
     pub fn update(&mut self, ctx: &egui::Context, anchor: Anchor, focus: usize) {
         let now = ctx.input(|i| i.time);
         if let Some(at) = self.edited_at {
-            if now - at >= DEBOUNCE {
+            let delay = if self.query.is_empty() {
+                0.0
+            } else if self.channel.as_ref().is_some_and(|ch| ch.0.lock().unwrap().fully_cached) {
+                CACHED_DEBOUNCE
+            } else {
+                DEBOUNCE
+            };
+            if now - at >= delay {
                 self.edited_at = None;
                 self.apply_query(anchor);
             } else {
-                ctx.request_repaint_after(Duration::from_secs_f64(DEBOUNCE - (now - at)));
+                ctx.request_repaint_after(Duration::from_secs_f64(delay - (now - at)));
             }
         }
         self.update_pending();
@@ -781,6 +790,10 @@ enum Slot {
 /// Page text the worker keeps, within a byte budget. The byte count only changes here.
 struct TextCache {
     slots: Vec<Slot>,
+    cached: usize,
+    /// Only counted, resident pages may be evicted. Build this index on
+    /// first overflow, so documents that fit need no extra allocations.
+    evictable: Option<BTreeSet<usize>>,
     bytes: usize,
     budget: usize,
 }
@@ -789,13 +802,17 @@ impl TextCache {
     /// Pages already read (`read[p]`) start out evicted.
     fn new(read: &[bool], budget: usize) -> Self {
         let slots = read.iter().map(|&r| if r { Slot::Evicted } else { Slot::Unread }).collect();
-        Self { slots, bytes: 0, budget }
+        Self { slots, cached: 0, evictable: None, bytes: 0, budget }
     }
 
     /// Takes page `p`'s text out of the cache, if it's there.
     fn take(&mut self, p: usize) -> Option<PageText> {
         match std::mem::replace(&mut self.slots[p], Slot::Evicted) {
             Slot::Cached(text) => {
+                self.cached -= 1;
+                if let Some(index) = &mut self.evictable {
+                    index.remove(&p);
+                }
                 self.bytes -= text.bytes();
                 Some(text)
             }
@@ -806,25 +823,38 @@ impl TextCache {
         }
     }
 
-    /// Keeps `text` for page `p` if it fits the budget, first pushing out pages that
-    /// `evictable` allows (those already counted), farthest from `focus` first. Otherwise
-    /// the page is marked read but not kept.
-    fn put(&mut self, p: usize, text: PageText, focus: usize, evictable: &[bool]) {
+    fn mark_counted(&mut self, p: usize) {
+        if let Some(index) = &mut self.evictable {
+            index.insert(p);
+        }
+    }
+
+    /// Evict counted pages farthest from focus first. For equal distances
+    /// choose the higher page number, as the original linear scan did.
+    fn put(&mut self, p: usize, text: PageText, focus: usize, counted: &[bool]) {
         let bytes = text.bytes();
-        if let Slot::Cached(old) = std::mem::replace(&mut self.slots[p], Slot::Evicted) {
-            self.bytes -= old.bytes();
+        self.take(p);
+        self.slots[p] = Slot::Evicted;
+        if bytes > self.budget {
+            return;
         }
-        while self.bytes + bytes > self.budget {
-            let victim = (0..self.slots.len())
-                .filter(|&q| q != p && evictable[q] && matches!(self.slots[q], Slot::Cached(_)))
-                .max_by_key(|&q| q.abs_diff(focus));
-            let Some(victim) = victim else { break };
-            self.take(victim);
+        while self.bytes > self.budget - bytes {
+            let index = self.evictable.get_or_insert_with(|| {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(q, slot)| (counted[q] && matches!(slot, Slot::Cached(_))).then_some(q))
+                    .collect()
+            });
+            let (Some(&first), Some(&last)) = (index.first(), index.last()) else { return };
+            self.take(if first.abs_diff(focus) > last.abs_diff(focus) { first } else { last });
         }
-        if self.bytes + bytes <= self.budget {
-            self.bytes += bytes;
-            self.slots[p] = Slot::Cached(text);
+        self.cached += 1;
+        if counted[p] {
+            self.mark_counted(p);
         }
+        self.bytes += bytes;
+        self.slots[p] = Slot::Cached(text);
     }
 }
 
@@ -909,7 +939,10 @@ impl Worker {
                     if inbox.query.0 != self.generation {
                         self.generation = inbox.query.0;
                         self.query = inbox.query.1.clone();
-                        self.counted.iter_mut().for_each(|c| *c = false);
+                        self.counted.fill(false);
+                        if let Some(index) = &mut self.cache.evictable {
+                            index.clear();
+                        }
                         self.cursor = 0;
                         self.match_cursor = 0;
                     }
@@ -943,6 +976,7 @@ impl Worker {
             };
             let Some((job, focus)) = next else { break };
             let urgent = matches!(job, Job::Geometry(_));
+            let matching = matches!(job, Job::Match);
             let (counts, highlights) = autoreleasepool(|| self.run_job(job, focus));
 
             let (lock, _) = &*self.channel;
@@ -957,11 +991,16 @@ impl Worker {
             inbox.scanned = self.scanned;
             inbox.with_text = self.with_text;
             inbox.cache_bytes = self.cache.bytes;
+            // Scanned pages can have been evicted or belong to a suspended worker.
+            let was_cached = inbox.fully_cached;
+            inbox.fully_cached = self.cache.cached == self.cache.slots.len();
+            let ready =
+                inbox.fully_cached && (!was_cached || (matching && self.match_cursor == self.cache.slots.len()));
             inbox.loaded += std::mem::take(&mut self.loaded);
             inbox.extracted += std::mem::take(&mut self.extracted);
             drop(inbox);
             // Progress while reading needn't redraw at the rate pages are read.
-            if urgent {
+            if urgent || ready {
                 self.repaint.request();
             } else {
                 self.repaint.after(Duration::from_millis(50));
@@ -1014,6 +1053,7 @@ impl Worker {
                     {
                         counts.push((p as u32, text.count(&query)));
                         self.counted[p] = true;
+                        self.cache.mark_counted(p);
                     }
                 }
                 self.match_cursor = end;
@@ -1197,8 +1237,73 @@ mod tests {
         assert_eq!(cache.bytes, one, "replacing a page's text doesn't count it twice");
         cache.put(1, text(), 0, &counted);
         cache.put(2, text(), 0, &counted);
+        assert_eq!(cache.cached, 2);
         assert_eq!(cache.bytes, one * 2, "the farthest counted page went");
         assert!(matches!(cache.slots[2], Slot::Cached(_)) && matches!(cache.slots[1], Slot::Evicted));
+    }
+
+    #[test]
+    fn cache_eviction_tracks_focus_ties_and_counted_pages() {
+        let text = || PageText::new("page");
+        let one = text().bytes();
+        let mut cache = TextCache::new(&[false; 11], one * 3);
+        let mut counted = [true; 11];
+        for p in [0, 5, 10] {
+            cache.put(p, text(), 5, &counted);
+        }
+        cache.put(6, text(), 5, &counted);
+        assert!(matches!(cache.slots[10], Slot::Evicted), "ties evict the higher page");
+        // A new query has counted pages 5 and 6 so far.
+        counted[0] = false;
+        cache.evictable.as_mut().unwrap().clear();
+        cache.mark_counted(5);
+        cache.mark_counted(6);
+        cache.put(7, text(), 10, &counted);
+        assert!(matches!(cache.slots[0], Slot::Cached(_)), "uncounted pages stay protected");
+        assert!(matches!(cache.slots[5], Slot::Evicted));
+        counted[0] = true;
+        cache.mark_counted(0);
+        cache.put(8, text(), 10, &counted);
+        assert!(matches!(cache.slots[0], Slot::Evicted), "newly counted pages become evictable");
+        cache.put(9, text(), 0, &counted);
+        assert!(matches!(cache.slots[8], Slot::Evicted), "focus changes apply immediately");
+        assert_eq!(cache.cached, 3);
+        assert_eq!(cache.evictable.as_ref().unwrap().len(), 3);
+        assert_eq!(cache.bytes, one * 3);
+    }
+
+    #[test]
+    fn cache_oversized_page_preserves_other_residents() {
+        let text = || PageText::new("page");
+        let one = text().bytes();
+        let mut cache = TextCache::new(&[false; 3], one * 2);
+        cache.put(0, text(), 0, &[true; 3]);
+        cache.put(1, text(), 0, &[true; 3]);
+        cache.put(0, PageText::new(&"large".repeat(100)), 0, &[true; 3]);
+        assert!(matches!(cache.slots[0], Slot::Evicted));
+        assert!(matches!(cache.slots[1], Slot::Cached(_)));
+        assert_eq!(cache.bytes, one);
+        assert_eq!(cache.cached, 1);
+    }
+
+    #[test]
+    fn cache_large_document_evicts_multiple_residents() {
+        let pages = 1_000_000;
+        let counted = vec![true; pages];
+        let text = || PageText::new("page");
+        let one = text().bytes();
+        let mut cache = TextCache::new(&vec![false; pages], one * 4);
+        for p in [0, 100, 500_000, pages - 1] {
+            cache.put(p, text(), 0, &counted);
+        }
+        let larger = PageText::new("pagepagepage");
+        let bytes = larger.bytes();
+        cache.put(1, larger, 0, &counted);
+        assert_eq!(cache.evictable, Some(BTreeSet::from([0, 1, 100])));
+        assert_eq!(cache.bytes, one * 2 + bytes);
+        assert_eq!(cache.cached, 3);
+        assert!(cache.take(1).is_some());
+        assert_eq!(cache.evictable, Some(BTreeSet::from([0, 100])));
     }
 
     /// A search on a file that doesn't exist: its workers find no text, which is all these
@@ -1207,6 +1312,25 @@ mod tests {
         let ctx = egui::Context::default();
         let search = Search::new(&ctx, PathBuf::from("/nonexistent.pdf"), Rotations::default(), pages, 0, None);
         (ctx, search)
+    }
+
+    #[test]
+    fn debounce_shortens_when_read_ahead_finishes_and_clears_immediately() {
+        let (ctx, mut s) = search(3);
+        s.suspend();
+        s.channel = Some(Arc::new((Mutex::new(Inbox::default()), Condvar::new())));
+        s.query = "abc".to_owned();
+        let now = ctx.input(|i| i.time);
+        s.edited(now - 0.04);
+        s.update(&ctx, (0, 0.0), 0);
+        assert!(s.searched.is_none());
+        s.with_inbox(|i| i.fully_cached = true);
+        s.update(&ctx, (0, 0.0), 0);
+        assert!(s.searched.is_some());
+        s.query.clear();
+        s.edited(now);
+        s.update(&ctx, (0, 0.0), 0);
+        assert!(s.searched.is_none());
     }
 
     #[test]

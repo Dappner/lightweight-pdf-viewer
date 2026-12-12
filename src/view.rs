@@ -27,10 +27,9 @@ use crate::text_layers::{MIN_LAYER_HEIGHT, TextLayers};
 
 pub const MIN_ZOOM: f32 = 0.1;
 pub const MAX_ZOOM: f32 = 8.0;
-/// Seconds the zoom must stay unchanged before tiles are re-rendered at the new scale.
-// TODO(perf): 0.15 s is most of the ~175 ms "zoom to sharp" in the benchmark. Try
-// 0.08-0.1 s: sharper sooner, but more discarded renders during a slow pinch.
-const ZOOM_SETTLE: f64 = 0.15;
+/// Coalesce key repeats, but give continuous pinch and wheel events more time to settle.
+const COMMAND_SETTLE: f64 = 0.05;
+const GESTURE_SETTLE: f64 = 0.15;
 /// Points a second the pages scroll per point a selection is dragged past the top or bottom
 /// edge, up to [`EDGE_SCROLL_MAX`] points past.
 const EDGE_SCROLL: f32 = 30.0;
@@ -48,15 +47,6 @@ pub struct Wants {
     pub prefetch: Vec<Key>,
 }
 
-impl Wants {
-    pub fn into_queue(self) -> Vec<Key> {
-        let mut queue = self.visible;
-        queue.extend(self.thumbs);
-        queue.extend(self.prefetch);
-        queue
-    }
-}
-
 /// Snapshot pixels per point: half of Retina resolution, never below 1×.
 pub fn snapshot_scale(pixels_per_point: f32) -> f32 {
     (pixels_per_point * 0.5).max(1.0)
@@ -71,9 +61,46 @@ impl View {
         layout.content_size(zoom, self.viewport.width()).x
     }
 
+    /// Preserve the top reading position and horizontal centre as estimates change.
+    pub fn measure_page(&mut self, layout: &mut DocLayout, page: usize, size: Vec2) {
+        if !layout.estimated(page) {
+            return;
+        }
+        if layout.page_size(page) == size || self.zoom == 0.0 {
+            if layout.measure(page, size) {
+                self.thumbnail_layout = None;
+            }
+            return;
+        }
+        let place = self.place(layout);
+        let width = self.viewport.width();
+        let old_width = self.content_width(layout, self.zoom);
+        let fit = (self.zoom - fit_width_zoom(layout, width)).abs() < 1e-3;
+        layout.measure(page, size);
+        self.thumbnail_layout = None;
+        if fit {
+            self.zoom = fit_width_zoom(layout, width);
+        }
+        let delta = (self.content_width(layout, self.zoom) - old_width) * 0.5;
+        // A measurement below the reading row needn't interrupt kinetic scrolling.
+        if page >= layout.spread(place.page).end && delta == 0.0 && self.zoom == place.zoom {
+            return;
+        }
+        let landed = self.landed_page;
+        self.go_to_place(layout, place.page, place.y);
+        self.landed_page = landed;
+        if let Some(offset) = &mut self.pending_offset {
+            offset.x = (offset.x + delta).max(0.0);
+        }
+    }
+
     /// Changes the zoom while keeping the document point under `anchor` (relative to the
     /// viewport's top-left) fixed on screen.
     pub fn zoom_about(&mut self, layout: &DocLayout, zoom: f32, anchor: Vec2, now: f64) {
+        self.schedule_zoom(layout, zoom, anchor, now + COMMAND_SETTLE);
+    }
+
+    fn schedule_zoom(&mut self, layout: &DocLayout, zoom: f32, anchor: Vec2, render_at: f64) {
         let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         if zoom == self.zoom || layout.page_count() == 0 {
             return;
@@ -87,7 +114,7 @@ impl View {
         let new_point = new_rect.min + in_page * zoom;
 
         self.zoom = zoom;
-        self.zoom_changed_at = now;
+        self.render_zoom_at = render_at;
         self.pending_offset = Some((new_point.to_vec2() - anchor).max(Vec2::ZERO));
     }
 
@@ -178,7 +205,7 @@ impl View {
         let place = self.place(layout);
         layout.set_mode(mode);
         self.zoom = fit_width_zoom(layout, self.viewport.width());
-        self.zoom_changed_at = now;
+        self.render_zoom_at = now + COMMAND_SETTLE;
         self.go_to_place(layout, place.page, place.y);
     }
 
@@ -209,6 +236,7 @@ pub struct Canvas<'a> {
     pub layout: &'a DocLayout,
     pub view: &'a mut View,
     pub snapshot: &'a mut Option<TextureHandle>,
+    pub snapshot_job: Option<&'a SnapshotJob>,
     pub cache: &'a mut TextureCache,
     pub failed: &'a HashSet<Key>,
     /// Link annotations of the pages loaded so far.
@@ -248,6 +276,7 @@ impl Canvas<'_> {
             layout,
             view,
             snapshot,
+            snapshot_job,
             cache,
             failed,
             links,
@@ -276,15 +305,15 @@ impl Canvas<'_> {
         if zoom_delta != 1.0
             && let Some(pointer) = hover.filter(|p| area.contains(*p))
         {
-            view.zoom_about(layout, view.zoom * zoom_delta, pointer - area.min, now);
+            view.schedule_zoom(layout, view.zoom * zoom_delta, pointer - area.min, now + GESTURE_SETTLE);
         }
 
         if view.zoom != view.render_zoom {
-            if now - view.zoom_changed_at >= ZOOM_SETTLE {
+            if now >= view.render_zoom_at {
                 view.prev_render_zoom.get_or_insert(view.render_zoom);
                 view.render_zoom = view.zoom;
             } else {
-                ui.ctx().request_repaint_after(Duration::from_secs_f64(ZOOM_SETTLE));
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(view.render_zoom_at - now));
             }
         }
 
@@ -319,6 +348,12 @@ impl Canvas<'_> {
             let mut over_link = false;
             let mut page_rects: Vec<(u32, Rect)> = Vec::new();
 
+            // The window can resize or jump before the first frame after activation.
+            if snapshot.is_some()
+                && (viewport.min.to_vec2() != view.offset || snapshot_job != Some(&view.snapshot_job(layout, doc, ppp)))
+            {
+                *snapshot = None;
+            }
             if let Some(texture) = snapshot.as_ref() {
                 let size = Vec2::from(texture.size().map(|v| v as f32)) / snapshot_scale(ppp);
                 painter.image(texture.id(), Rect::from_min_size(screen_viewport.min, size), UV, Color32::WHITE);
@@ -330,7 +365,7 @@ impl Canvas<'_> {
             // The page taking up the most of the viewport; the first one on a tie.
             let mut most_visible = (0.0, layout.page_at(viewport.top(), view.zoom));
             let pages = layout.pages_in(prefetch.top() - origin.y, prefetch.bottom() - origin.y, view.zoom);
-            for page in pages {
+            for page in pages.clone() {
                 let size = layout.page_size(page);
                 // Size the page from its rendered pixel dimensions so tiles map 1:1 onto
                 // physical pixels once the zoom settles (otherwise they get resampled).
@@ -339,6 +374,16 @@ impl Canvas<'_> {
                 let min = snap_pos(layout.page_rect(page, view.zoom, content.x).min + origin, ppp);
                 let rect = Rect::from_min_size(min, vec2(pw as f32, ph as f32) * points_per_pixel);
                 let visible = rect.intersects(screen_viewport);
+                if layout.estimated(page) {
+                    let key = Key::Size { doc, page: page as u32 };
+                    if visible {
+                        all_visible_ready = false;
+                        wants.visible.push(key);
+                    } else {
+                        wants.prefetch.push(key);
+                    }
+                    continue;
+                }
                 page_rects.push((page as u32, rect));
 
                 if visible {
@@ -401,6 +446,14 @@ impl Canvas<'_> {
                 }
             }
 
+            // Measure the next spread in either direction before it needs tiles.
+            // These requests follow all pixel work, and disappear on a jump.
+            for page in (pages.start.saturating_sub(2)..pages.start).chain(pages.end..pages.end + 2) {
+                if layout.estimated(page) {
+                    wants.prefetch.push(Key::Size { doc, page: page as u32 });
+                }
+            }
+
             let scales = [Some(scale), prev_scale];
             show_highlights(ui, text_boxes, &visible_pages, rotations, layout, cache, doc, scales);
             select(ui, &pointer, text, view, &page_rects, over_link, screen_viewport);
@@ -425,12 +478,10 @@ impl Canvas<'_> {
                         painter.rect_filled(rect, 0.0, tint);
                         continue;
                     }
-                    text.want(ui.ctx(), page);
-                    let Some(layer) = text.layer(page) else { continue };
-                    let Some(range) = selection.range_on(page, layer.len()) else { continue };
-                    for area in layer.rects(range) {
+                    text.want_selection(ui.ctx(), page);
+                    text.selected_rects(page, |area| {
                         painter.rect_filled(find_bar::on_page(rect, area), 0.0, tint);
-                    }
+                    });
                 }
             }
 
@@ -543,12 +594,15 @@ fn selected_lines(text: &TextLayers, boxes: &TextBoxes, rotations: &Rotations) -
     let selection = text.selection().filter(|s| !s.is_empty())?;
     let mut pages = Vec::new();
     for page in selection.pages() {
-        let layer = text.layer(page)?;
         boxes.highlights(page)?;
-        let Some(range) = selection.range_on(page, layer.len()) else { continue };
         let rotation = rotations.of(page);
-        let rects = layer.rects(range).map(|r| Rect::from_two_pos(unturn(r.min, rotation), unturn(r.max, rotation)));
-        pages.push((page, rects.collect()));
+        let mut rects = Vec::new();
+        text.selected_rects(page, |r| {
+            rects.push(Rect::from_two_pos(unturn(r.min, rotation), unturn(r.max, rotation)));
+        })?;
+        if !rects.is_empty() {
+            pages.push((page, rects));
+        }
     }
     Some(pages)
 }
@@ -627,7 +681,7 @@ fn annotate(
             // Waits for the text of the pages selected.
             None => {
                 for page in text.selection().into_iter().flat_map(|s| s.pages()) {
-                    text.want(ui.ctx(), page);
+                    text.want_selection(ui.ctx(), page);
                 }
             }
         }
@@ -1292,6 +1346,39 @@ mod tests {
                 assert!((view.pending_offset.unwrap().y - offset).abs() < 0.01, "offset {offset}");
             }
         }
+    }
+
+    #[test]
+    fn reflow_preserves_the_reading_position_and_explicit_zoom() {
+        for mode in [PageLayout::Single, PageLayout::Book, PageLayout::TwoPages] {
+            let mut layout = DocLayout::from_prefix(1000, vec![vec2(612.0, 792.0); 8], mode);
+            let mut view =
+                View { zoom: 2.0, viewport: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), ..View::default() };
+            view.go_to_place(&layout, 501, 0.375);
+            view.measure_page(&mut layout, 499, vec2(812.0, 1100.0));
+            view.measure_page(&mut layout, 501, vec2(612.0, 960.0));
+            let place = view.place(&layout);
+            assert_eq!(place.page, 501);
+            assert!((place.y - 0.375).abs() < 0.001);
+            assert_eq!(view.zoom, 2.0);
+            assert_eq!(view.pending_offset.unwrap().x, if mode == PageLayout::Single { 200.0 } else { 400.0 });
+        }
+    }
+
+    #[test]
+    fn discovering_a_wider_page_keeps_fit_width() {
+        let mut layout = DocLayout::from_prefix(500, vec![vec2(612.0, 792.0); 8], PageLayout::Single);
+        let mut view = View {
+            zoom: fit_width_zoom(&layout, 800.0),
+            viewport: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)),
+            ..View::default()
+        };
+        view.go_to_page(&layout, 350);
+        view.measure_page(&mut layout, 350, vec2(920.0, 612.0));
+        assert_eq!(view.zoom, fit_width_zoom(&layout, 800.0));
+        assert_eq!(view.place(&layout).page, 350);
+        assert!(!layout.estimated(350));
+        assert!(layout.estimated(351));
     }
 
     #[test]

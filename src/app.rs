@@ -57,6 +57,8 @@ pub struct State {
     texture_budget: usize,
     /// What each window wanted rendered in its latest frame, by serial.
     wants: HashMap<u64, Wants>,
+    render_requests: Vec<Key>,
+    awaited: HashSet<Key>,
     /// The tabs showing, as the file watcher was last told: each one's document, window and
     /// the version of its file it shows.
     watched: Vec<(DocId, ViewportId, Option<Stamp>)>,
@@ -145,7 +147,7 @@ pub struct Stats {
     /// The active tab has a place to go back to, and one to go forward to.
     pub retraceable: (bool, bool),
     pub texture_bytes: usize,
-    /// Compressed snapshots held by background tabs.
+    /// Compressed snapshots held by tabs.
     pub snapshot_bytes: usize,
     /// What those snapshots' buffers have allocated, which can exceed `snapshot_bytes`.
     pub snapshot_capacity: usize,
@@ -281,6 +283,8 @@ impl State {
             quitting: false,
             texture_budget: tuning.texture_budget,
             wants: HashMap::default(),
+            render_requests: Vec::new(),
+            awaited: HashSet::default(),
             watched: Vec::new(),
             rendered: 0,
             discarded: 0,
@@ -519,13 +523,7 @@ impl State {
 
     /// Takes in one result from the render thread.
     fn handle(&mut self, ctx: &Context, output: Output) {
-        let doc = match &output {
-            Output::Opened { doc, .. }
-            | Output::Snapshot { doc, .. }
-            | Output::Links { doc, .. }
-            | Output::Outline { doc, .. } => *doc,
-            Output::Image { key, .. } | Output::Failed(key) => key.doc(),
-        };
+        let doc = output.doc();
         if let Some((w, _)) = self.find_doc(doc).or_else(|| self.find_reload(doc)) {
             ctx.request_repaint_of(self.windows[w].viewport);
         }
@@ -556,9 +554,9 @@ impl State {
                     }
                     // A file that changed on disk has loaded: its tab shows it, where it was.
                     let mut restore = window::place_to_restore(tab);
-                    if let (Some(place), Ok(sizes)) = (&mut restore, &result) {
+                    if let (Some(place), Ok((count, _))) = (&mut restore, &result) {
                         // On its last page, if the page it was on is gone.
-                        place.page = place.page.min(sizes.len().saturating_sub(1));
+                        place.page = place.page.min(count.saturating_sub(1));
                     }
                     window::replace(ctx, &mut self.shared, tab, doc, restore, viewport, active);
                     tab.quiet_find = tab.search.is_some();
@@ -567,8 +565,9 @@ impl State {
                 let tab = &mut self.windows[w].tabs[i];
                 let restore = tab.restore.take();
                 tab.doc = match result {
-                    Ok(sizes) => {
-                        let layout = DocLayout::new(sizes, restore.map(|p| p.layout).unwrap_or_default());
+                    Ok((count, sizes)) => {
+                        let layout =
+                            DocLayout::from_prefix(count, sizes, restore.map(|p| p.layout).unwrap_or_default());
                         if let Some(place) = restore
                             && place.page < layout.page_count()
                         {
@@ -601,6 +600,14 @@ impl State {
                     tab.restore = None;
                 }
             }
+            Output::Size { doc, page, size } => {
+                if let Some((w, i)) = self.find_doc(doc) {
+                    let tab = &mut self.windows[w].tabs[i];
+                    if let DocState::Ready(layout) = &mut tab.doc {
+                        tab.view.measure_page(layout, page as usize, size);
+                    }
+                }
+            }
             Output::Image { key, size, pixels } if self.is_active(key.doc()) => {
                 let (texture, bytes) = match pixels {
                     // Charge even texture-free entries so long runs of blank pages stay bounded.
@@ -628,19 +635,26 @@ impl State {
                     self.shared.cache.evict_doc(key.doc());
                 }
             }
-            Output::Snapshot { doc, snapshot } => {
-                let Some((w, i)) = self.find_doc(doc) else { return };
-                // A failed replacement must not erase the last usable snapshot. A result
-                // may arrive after switching back; show it until the visible tiles are ready.
-                if let Some(snapshot) = snapshot {
-                    if self.windows[w].active == i && !self.windows[w].visible_ready {
-                        let tab = &mut self.windows[w].tabs[i];
-                        if let Some(texture) = snapshot_texture(ctx, &snapshot) {
-                            tab.snapshot_texture = Some(texture);
-                        }
-                    }
-                    self.windows[w].tabs[i].snapshot = Some(snapshot);
+            Output::Snapshot { job, qoi } => {
+                let Some((w, i)) = self.find_doc(job.doc) else { return };
+                let window = &mut self.windows[w];
+                let tab = &mut window.tabs[i];
+                // A switch can supersede a job even after the renderer started it.
+                if !tab.pending_snapshot.as_ref().is_some_and(|p| Arc::ptr_eq(p, &job)) {
+                    return;
                 }
+                tab.pending_snapshot = None;
+                let Some(qoi) = qoi else { return };
+                let snapshot = crate::renderer::Snapshot { job, qoi };
+                if window.active == i
+                    && !window.visible_ready
+                    && let DocState::Ready(layout) = &tab.doc
+                    && *snapshot.job == tab.view.snapshot_job(layout, tab.id, ctx.pixels_per_point())
+                    && let Some(texture) = snapshot_texture(ctx, &snapshot)
+                {
+                    tab.snapshot_texture = Some(texture);
+                }
+                tab.snapshot = Some(snapshot);
             }
             Output::Links { doc, page, links, text_boxes, highlights } => {
                 if let Some((w, i)) = self.find_doc(doc)
@@ -826,7 +840,10 @@ impl State {
             .map(|r| (r.area() * ppp * ppp * 4.0 * WINDOW_BUFFERS) as u64)
             .sum();
 
-        let mut wants = Wants::default();
+        let mut wants = self.wants.remove(&serial).unwrap_or_default();
+        wants.visible.clear();
+        wants.thumbs.clear();
+        wants.prefetch.clear();
         let requests = self.windows[w].ui(ctx, &mut self.shared, &mut wants);
         self.wants.insert(serial, wants);
         let (focused, close) = ctx.input(|i| (i.viewport().focused == Some(true), i.viewport().close_requested()));
@@ -864,7 +881,7 @@ impl State {
         }
 
         self.save_session(false);
-        self.request_renders();
+        self.request_renders(ctx);
         self.watch_files();
     }
 
@@ -883,17 +900,25 @@ impl State {
 
     /// Hands the render thread what every window wants (see [`Self::render_queue`]) and
     /// trims the texture cache.
-    fn request_renders(&mut self) {
-        let queue = self.render_queue();
+    fn request_renders(&mut self, ctx: &Context) {
+        let mut queue = std::mem::take(&mut self.render_requests);
+        self.render_queue(&mut queue);
         let showing = self.windows.iter().filter(|w| !w.tabs.is_empty()).count().max(1);
         self.shared.renderer.set_open_limit(showing);
-        self.shared.renderer.set_wanted(queue);
+        self.shared.renderer.set_wanted(&queue);
+        self.render_requests = queue;
 
         // A parked tab that has lost tiles to the budget would come back with holes, so it
         // gives up the rest and shows its snapshot when switched back to instead.
         self.shared.cache.set_budget(self.texture_budget * showing);
-        let awaited: HashSet<Key> = self.wants.values().flat_map(|w| w.visible.iter().copied()).collect();
-        let evicted = self.shared.cache.trim(&awaited);
+        self.awaited.clear();
+        self.awaited.extend(self.wants.values().flat_map(|w| w.visible.iter().copied()));
+        let (delay, target) =
+            self.shared.cache.idle_target(ctx.input(|i| i.time), self.shared.config.memory != Memory::Fast);
+        if let Some(seconds) = delay {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(seconds));
+        }
+        let evicted = self.shared.cache.trim(target, &self.awaited);
         for window in &mut self.windows {
             if let Some((parked, _)) = window.parked
                 && evicted.contains(&parked)
@@ -906,34 +931,43 @@ impl State {
     /// What every window wants rendered, the focused window's pages first. Windows that
     /// haven't drawn since their wants were met still list them, so what's already rendered
     /// is left out. Every open window keeps its current pages even when unfocused.
-    fn render_queue(&self) -> Vec<Key> {
+    fn render_queue(&self, queue: &mut Vec<Key>) {
+        queue.clear();
         let focused = self.windows[self.focused].serial;
-        let mut order: Vec<u64> = self.windows.iter().map(|w| w.serial).collect();
-        order.sort_by_key(|serial| *serial != focused);
-        let mut merged = Wants::default();
-        for serial in &order {
-            if let Some(w) = self.wants.get(serial) {
-                merged.visible.extend(&w.visible);
-                merged.thumbs.extend(&w.thumbs);
-                merged.prefetch.extend(&w.prefetch);
+        // Keep category priority across windows, then focused-window priority within each
+        // category. Iterate directly so no ordering or intermediate Wants vectors are needed.
+        for category in 0..3 {
+            for window in self
+                .windows
+                .iter()
+                .filter(|w| w.serial == focused)
+                .chain(self.windows.iter().filter(|w| w.serial != focused))
+            {
+                if let Some(wants) = self.wants.get(&window.serial) {
+                    queue.extend(match category {
+                        0 => &wants.visible,
+                        1 => &wants.thumbs,
+                        _ => &wants.prefetch,
+                    });
+                }
             }
         }
-        let mut queue = merged.into_queue();
         queue.retain(|key| {
             !self.shared.cache.contains(key)
                 && !self.shared.failed.contains(key)
+                && !matches!(*key, Key::Size { doc, page } if self.find_doc(doc).is_some_and(|(w, i)| {
+                    matches!(&self.windows[w].tabs[i].doc, DocState::Ready(layout) if !layout.estimated(page as usize))
+                }))
                 && !matches!(*key, Key::Links { doc, page } if self.find_doc(doc).is_some_and(|(w, i)| {
                     self.windows[w].tabs[i].links.contains_key(&page)
                 }))
         });
-        queue
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::renderer::Snapshot;
     use eframe::egui;
 
     /// An app with one tab (whose file doesn't exist, so it never loads) and a page tile of it.
@@ -949,6 +983,30 @@ mod tests {
 
     fn tile(doc: DocId) -> Key {
         Key::Tile { doc, page: 0, scale: 100, tx: 0, ty: 0 }
+    }
+
+    #[test]
+    fn render_queue_reuses_storage_and_preserves_category_priority() {
+        let (ctx, mut state, _) = app();
+        state.add_window(&ctx, window_builder());
+        state.focused = 1;
+        let key = |page| Key::Thumb { doc: 999, page, width: 100 };
+        for (index, window) in state.windows.iter().enumerate() {
+            let base = index as u32 * 3;
+            state.wants.insert(
+                window.serial,
+                Wants { visible: vec![key(base)], thumbs: vec![key(base + 1)], prefetch: vec![key(base + 2)] },
+            );
+        }
+        let mut queue = Vec::with_capacity(32);
+        let ptr = queue.as_ptr();
+        state.render_queue(&mut queue);
+        assert_eq!(queue, [key(3), key(0), key(4), key(1), key(5), key(2)]);
+        assert_eq!(queue.as_ptr(), ptr);
+        state.wants.clear();
+        state.render_queue(&mut queue);
+        assert!(queue.is_empty());
+        assert_eq!(queue.as_ptr(), ptr);
     }
 
     #[test]
@@ -1101,7 +1159,7 @@ mod tests {
         assert_eq!(state.windows[0].parked.map(|p| p.0), Some(doc));
         assert_eq!(state.stats().search_workers, 1);
         state.texture_budget = 0;
-        state.request_renders();
+        state.request_renders(&ctx);
         assert!(state.windows[0].parked.is_none());
         assert_eq!(state.stats().search_workers, 0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -1133,28 +1191,71 @@ mod tests {
         assert!(search.done(), "adoption left the search paused");
     }
 
-    fn snapshot() -> Snapshot {
-        Snapshot { size: [1, 1], qoi: qoi::encode_to_vec([255u8; 4], 1, 1).unwrap() }
+    fn snapshot(ctx: &Context, state: &mut State) -> Output {
+        let tab = &mut state.windows[0].tabs[0];
+        let DocState::Ready(layout) = &tab.doc else { panic!() };
+        let job = Arc::new(tab.view.snapshot_job(layout, tab.id, ctx.pixels_per_point()));
+        tab.pending_snapshot = Some(job.clone());
+        let [w, h] = job.size;
+        let mut qoi = qoi::encode_to_vec(vec![255u8; (w * h * 4) as usize], w, h).unwrap();
+        qoi.shrink_to_fit();
+        Output::Snapshot { job, qoi: Some(qoi) }
+    }
+
+    fn ready_tab(state: &mut State) {
+        let tab = &mut state.windows[0].tabs[0];
+        tab.doc = DocState::Ready(DocLayout::new(vec![Vec2::splat(1000.0)], Default::default()));
+        tab.view.zoom = 1.0;
+        tab.view.render_zoom = 1.0;
+        tab.view.viewport = egui::Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+    }
+
+    #[test]
+    fn snapshots_reuse_only_the_same_view_and_ignore_superseded_results() {
+        let (ctx, mut state, _) = app();
+        ready_tab(&mut state);
+        let first = snapshot(&ctx, &mut state);
+        state.handle(&ctx, first);
+        state.open(&ctx, "/nonexistent/b.pdf".into());
+        assert!(state.windows[0].tabs[0].pending_snapshot.is_none());
+        state.windows[0].activate(&ctx, &mut state.shared, 0);
+        state.windows[0].tabs[0].view.offset.y += 50.0;
+        state.windows[0].activate(&ctx, &mut state.shared, 1);
+        let job = state.windows[0].tabs[0].pending_snapshot.clone().unwrap();
+        state.windows[0].activate(&ctx, &mut state.shared, 0);
+        state.windows[0].activate(&ctx, &mut state.shared, 1);
+        assert!(Arc::ptr_eq(&job, state.windows[0].tabs[0].pending_snapshot.as_ref().unwrap()));
+        state.windows[0].activate(&ctx, &mut state.shared, 0);
+        state.windows[0].tabs[0].view.offset.y = 0.0;
+        state.windows[0].activate(&ctx, &mut state.shared, 1);
+        state.handle(&ctx, Output::Snapshot { job, qoi: Some(vec![]) });
+        let tab = &state.windows[0].tabs[0];
+        assert!(tab.pending_snapshot.is_none());
+        assert!(!tab.snapshot.as_ref().unwrap().qoi.is_empty());
     }
 
     #[test]
     fn late_snapshot_covers_a_tab_switched_back_before_rendering() {
-        let (ctx, mut state, doc) = app();
+        let (ctx, mut state, _) = app();
+        ready_tab(&mut state);
+        let result = snapshot(&ctx, &mut state);
         state.windows[0].visible_ready = true;
         state.open(&ctx, "/nonexistent/b.pdf".into());
         state.windows[0].activate(&ctx, &mut state.shared, 0);
         assert!(!state.windows[0].visible_ready);
-        state.handle(&ctx, Output::Snapshot { doc, snapshot: Some(snapshot()) });
+        state.handle(&ctx, result);
         assert!(state.windows[0].tabs[0].snapshot_texture.is_some());
         let texture = state.windows[0].tabs[0].snapshot_texture.as_ref().unwrap().id();
-        state.handle(&ctx, Output::Snapshot { doc, snapshot: None });
+        let job = state.windows[0].tabs[0].snapshot.as_ref().unwrap().job.clone();
+        state.windows[0].tabs[0].pending_snapshot = Some(job.clone());
+        state.handle(&ctx, Output::Snapshot { job, qoi: None });
         assert_eq!(state.windows[0].tabs[0].snapshot_texture.as_ref().unwrap().id(), texture);
         assert!(state.windows[0].tabs[0].snapshot.is_some());
     }
 
     #[test]
     fn failed_tiles_do_not_discard_the_snapshot() {
-        let (ctx, mut state, doc) = app();
+        let (ctx, mut state, _) = app();
         let tab = &mut state.windows[0].tabs[0];
         tab.doc = DocState::Ready(DocLayout::new(vec![Vec2::splat(1000.0)], Default::default()));
         tab.view.zoom = 1.0;
@@ -1171,7 +1272,8 @@ mod tests {
         let tiles: Vec<_> = wants.visible.into_iter().filter(|k| matches!(k, Key::Tile { .. })).collect();
         assert!(!tiles.is_empty());
         state.shared.failed.extend(tiles.iter().copied());
-        state.handle(&ctx, Output::Snapshot { doc, snapshot: Some(snapshot()) });
+        let result = snapshot(&ctx, &mut state);
+        state.handle(&ctx, result);
         let _ = ctx.run(raw(), |ctx| {
             state.windows[0].ui(ctx, &mut state.shared, &mut Wants::default());
         });
@@ -1187,6 +1289,12 @@ mod tests {
         });
         assert!(state.windows[0].visible_ready);
         assert!(state.windows[0].tabs[0].snapshot_texture.is_none(), "ready tiles kept the fallback alive");
+        assert!(state.windows[0].tabs[0].snapshot.is_some());
+
+        state.windows[0].tabs[0].snapshot.as_mut().unwrap().qoi.reserve(1024 * 1024);
+        let _ = ctx.run(raw(), |ctx| {
+            state.windows[0].ui(ctx, &mut state.shared, &mut Wants::default());
+        });
         assert!(state.windows[0].tabs[0].snapshot.is_none());
     }
 
@@ -1217,7 +1325,7 @@ mod tests {
                 tab.text_boxes.set_file(0, Vec::new(), Vec::new());
                 tab.text_boxes.change(0, |boxes| boxes.push(TextBox::new(Pos2::new(0.5, 0.5), "note".into())));
                 assert!(tab.text_boxes.unsaved());
-                Ok(vec![Vec2::splat(100.0); 3])
+                Ok((3, vec![Vec2::splat(100.0); 3]))
             } else {
                 Err("half written".to_string())
             };
@@ -1249,7 +1357,7 @@ mod tests {
         assert_eq!(state.shared.config.memory, Memory::Low);
         assert_eq!(state.texture_budget, low.texture_budget);
         assert_eq!(state.shared.prefetch, low.prefetch);
-        state.request_renders();
+        state.request_renders(&ctx);
         assert_eq!(state.shared.cache.budget(), low.texture_budget);
     }
 }

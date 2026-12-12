@@ -12,9 +12,9 @@
 //! - lines: `selectionForRange(whole page)` → `selectionsByLine` → `boundsForPage`.
 //! - hit: `characterIndexAtPoint` at 200 points on a page already parsed, per call.
 //!
-//! Then the whole document's text layer, reopening every 16 pages and draining the
+//! Then two complete passes (character boxes and line bounds), reopening every 16 pages and draining the
 //! autorelease pool after each, as the app does: total time, peak
-//! footprint, and what the layer would take in memory at 16 bytes a character.
+//! footprint, and what the layer would take in memory at 16 bytes per rectangle.
 //!
 //! macOS only: it reads text with PDFKit, which the synthetic engine elsewhere has no stand-in for.
 

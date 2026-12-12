@@ -1,12 +1,13 @@
 use eframe::egui::ahash::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use eframe::egui::{Rect, TextureHandle, Vec2};
 
 use crate::history::Place;
 use crate::jumps::Jumps;
 use crate::layout::{DocLayout, Rotations};
-use crate::renderer::{DocId, Link, OutlineEntry, Snapshot};
+use crate::renderer::{DocId, Link, OutlineEntry, Snapshot, SnapshotJob};
 use crate::search::Search;
 use crate::text_boxes::TextBoxes;
 use crate::text_layers::TextLayers;
@@ -28,6 +29,7 @@ pub struct Tab {
     pub view: View,
     /// Compressed viewport image taken when the tab went to the background.
     pub snapshot: Option<Snapshot>,
+    pub pending_snapshot: Option<Arc<SnapshotJob>>,
     /// Decoded snapshot, shown right after switching back until sharp tiles are ready.
     pub snapshot_texture: Option<TextureHandle>,
     /// Link annotations per page, loaded as pages become visible; cleared in the background.
@@ -72,7 +74,7 @@ pub struct View {
     pub render_zoom: f32,
     /// Previous render zoom, whose tiles are drawn while the new ones are rendering.
     pub prev_render_zoom: Option<f32>,
-    pub zoom_changed_at: f64,
+    pub render_zoom_at: f64,
     pub offset: Vec2,
     pub pending_offset: Option<Vec2>,
     /// Screen rect of the page canvas in the last frame.
@@ -108,6 +110,7 @@ impl Tab {
             doc: DocState::Loading,
             view: View::default(),
             snapshot: None,
+            pending_snapshot: None,
             snapshot_texture: None,
             links: HashMap::default(),
             outline: None,
@@ -130,7 +133,7 @@ impl Default for View {
             zoom: 0.0,
             render_zoom: 0.0,
             prev_render_zoom: None,
-            zoom_changed_at: 0.0,
+            render_zoom_at: 0.0,
             offset: Vec2::ZERO,
             pending_offset: None,
             viewport: Rect::NOTHING,

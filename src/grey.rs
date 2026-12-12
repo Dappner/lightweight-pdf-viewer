@@ -85,10 +85,59 @@ pub fn paint_part(painter: &Painter, image: Image, rect: Rect, uv: Rect, tint: C
 /// The pixels as one byte each, if they are all opaque grey. Only exact grey: anything else
 /// would draw differently.
 pub fn to_grey(pixels: &[Color32]) -> Option<Vec<u8>> {
-    // Whole pixels as u32s, which vectorizes: opaque grey is 0xFF_vv_vv_vv.
-    let words: &[u32] = bytemuck::cast_slice(pixels);
-    let grey = words.iter().fold(true, |grey, &w| grey & (w == ((w & 0xFF) * 0x01_01_01) | 0xFF_00_00_00));
-    grey.then(|| words.iter().map(|&w| w as u8).collect())
+    grey_rows(std::iter::once(pixels), pixels.len())
+}
+
+/// Read directly from a rendered strip. Stop at the first row containing colour.
+pub(crate) fn grey_rows<'a>(rows: impl Iterator<Item = &'a [Color32]>, len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(len);
+    for row in rows {
+        append_grey(row, &mut out)?;
+    }
+    Some(out)
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+fn append_grey(row: &[Color32], out: &mut Vec<u8>) -> Option<()> {
+    use std::arch::aarch64::*;
+
+    // LD4 deinterleaves 16 RGBA pixels. Check all channels while the red bytes are
+    // still in registers, reducing the validity mask just once per row.
+    let (blocks, tail) = row.as_chunks::<16>();
+    let start = out.len();
+    out.reserve(row.len());
+    // SAFETY: NEON is enabled, Color32 is four RGBA bytes, and each block supplies
+    // 64 readable bytes. Each store initializes 16 distinct bytes of reserved space.
+    unsafe {
+        let mut valid = vdupq_n_u8(255);
+        for (i, block) in blocks.iter().enumerate() {
+            let uint8x16x4_t(r, g, b, a) = vld4q_u8(block.as_ptr().cast());
+            let equal = vandq_u8(vceqq_u8(r, g), vceqq_u8(r, b));
+            valid = vandq_u8(valid, vandq_u8(a, equal));
+            vst1q_u8(out.as_mut_ptr().add(start + i * 16), r);
+        }
+        if vminvq_u8(valid) != 255 {
+            return None;
+        }
+        out.set_len(start + blocks.len() * 16);
+    }
+    append_portable(tail, out)
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+use append_portable as append_grey;
+
+fn append_portable(row: &[Color32], out: &mut Vec<u8>) -> Option<()> {
+    let words: &[u32] = bytemuck::cast_slice(row);
+    let grey = words.iter().fold(true, |grey, &w| {
+        let w = u32::from_le(w);
+        grey & (w == ((w & 0xFF) * 0x01_01_01) | 0xFF_00_00_00)
+    });
+    if !grey {
+        return None;
+    }
+    out.extend(row.iter().map(Color32::r));
+    Some(())
 }
 
 /// Sets up drawing grey tiles in the app's renderer. eframe's defaults are assumed for what

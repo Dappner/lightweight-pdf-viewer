@@ -222,6 +222,7 @@ struct PdfPage<'a> {
     index: u32,
     page: CFRetained<CGPDFPage>,
     geometry: PageGeometry,
+    raw_annotations: OnceCell<Option<CGPDFArrayRef>>,
     drawn_annotations: OnceCell<Vec<Retained<PDFAnnotation>>>,
 }
 
@@ -241,7 +242,14 @@ impl Pdf {
     fn page(&self, index: u32) -> Option<PdfPage<'_>> {
         let page = CGPDFDocument::page(Some(&self.cg), index as usize + 1)?;
         let geometry = PageGeometry::of(&page, self.rotations.of(index));
-        Some(PdfPage { doc: self, index, page, geometry, drawn_annotations: OnceCell::new() })
+        Some(PdfPage {
+            doc: self,
+            index,
+            page,
+            geometry,
+            raw_annotations: OnceCell::new(),
+            drawn_annotations: OnceCell::new(),
+        })
     }
 
     fn outline(&self) -> Vec<OutlineEntry> {
@@ -286,17 +294,25 @@ impl Pdf {
 }
 
 impl PdfPage<'_> {
+    /// The array belongs to the retained page. Check once per render batch so
+    /// pages without annotations never need a PDFKit page or annotation objects.
+    fn raw_annotations(&self) -> Option<CGPDFArrayRef> {
+        *self.raw_annotations.get_or_init(|| {
+            let dict = CGPDFPage::dictionary(Some(&self.page));
+            let mut raw = null_mut();
+            // SAFETY: the page owns both the dictionary and the returned array.
+            if dict.is_null() || !unsafe { CGPDFDictionary::array(dict, key(c"Annots"), &mut raw) } {
+                return None;
+            }
+            (unsafe { CGPDFArray::count(raw) } > 0).then_some(raw)
+        })
+    }
+
     /// CoreGraphics draws page content only. PDFKit draws the remaining annotation
     /// appearances; FreeText and Highlight are drawn by editable UI overlays instead.
     fn draw_annotations(&self, ctx: &CGContext) {
         let annotations = self.drawn_annotations.get_or_init(|| {
-            let mut raw = null_mut();
-            let dict = CGPDFPage::dictionary(Some(&self.page));
-            // SAFETY: dictionaries and arrays are owned by this page; out-pointers are valid.
-            let has_raw = !dict.is_null() && unsafe { CGPDFDictionary::array(dict, key(c"Annots"), &mut raw) };
-            if !has_raw {
-                return Vec::new();
-            }
+            let Some(raw) = self.raw_annotations() else { return Vec::new() };
             // SAFETY: PDFKit getters on the document owned by this worker. Pages without
             // annotations stay entirely on the CoreGraphics rendering path.
             let Some(page) = (unsafe { self.doc.pdf.pageAtIndex(self.index as usize) }) else {
@@ -308,7 +324,7 @@ impl PdfPage<'_> {
                 .filter(|(i, a)| {
                     let mut annotation = null_mut();
                     let mut flags = 0;
-                    if has_raw && unsafe { CGPDFArray::dictionary(raw, *i, &mut annotation) } {
+                    if unsafe { CGPDFArray::dictionary(raw, *i, &mut annotation) } {
                         unsafe { CGPDFDictionary::integer(annotation, key(c"F"), &mut flags) };
                     }
                     // Invisible, Hidden and NoView flags must also be respected: PDFKit's
@@ -348,6 +364,9 @@ impl PdfPage<'_> {
     }
 
     fn links(&self) -> Vec<Link> {
+        if self.raw_annotations().is_none() {
+            return Vec::new();
+        }
         let doc = self.doc;
         // SAFETY: plain PDFKit getters on objects owned by `doc`.
         let Some(pdf_page) = (unsafe { doc.pdf.pageAtIndex(self.index as usize) }) else { return vec![] };
@@ -382,12 +401,7 @@ impl PdfPage<'_> {
     /// The page's annotations of `subtype`, in the file's order: dictionaries owned by the
     /// page.
     fn annotations(&self, subtype: &str) -> Vec<CGPDFDictionaryRef> {
-        let page = CGPDFPage::dictionary(Some(&self.page));
-        let mut annots: CGPDFArrayRef = null_mut();
-        // SAFETY: `page` is the page's dictionary or null, and the out-pointers are valid.
-        if page.is_null() || !unsafe { CGPDFDictionary::array(page, key(c"Annots"), &mut annots) } {
-            return Vec::new();
-        }
+        let Some(annots) = self.raw_annotations() else { return Vec::new() };
         // SAFETY: `annots` is a valid array owned by the page, and the out-pointers are valid.
         (0..unsafe { CGPDFArray::count(annots) })
             .filter_map(|i| {
@@ -402,6 +416,9 @@ impl PdfPage<'_> {
     /// The page's FreeText annotations, read from its dictionary: PDFKit doesn't read back
     /// the font size and colour it writes (it saves them as a name, not a string).
     fn text_boxes(&self) -> Vec<TextBox> {
+        if self.raw_annotations().is_none() {
+            return Vec::new();
+        }
         // Positions are on the page as the file turns it, before the reader's rotation.
         let geometry = PageGeometry::of(&self.page, Rotation::default());
         let mut boxes = Vec::new();
@@ -429,6 +446,9 @@ impl PdfPage<'_> {
     /// The page's Highlight annotations: a rect per quadrilateral, or the annotation's rect
     /// when it has none.
     fn highlights(&self) -> Vec<Highlight> {
+        if self.raw_annotations().is_none() {
+            return Vec::new();
+        }
         let geometry = PageGeometry::of(&self.page, Rotation::default());
         let mut highlights = Vec::new();
         for (origin, annot) in self.annotations("Highlight").into_iter().enumerate() {
@@ -1092,6 +1112,37 @@ mod tests {
     const TURNED: [(usize, usize); 3] = [(15, 5), (15, 35), (4, 20)];
 
     #[test]
+    fn annotation_fast_path_distinguishes_missing_empty_and_link_arrays() {
+        use lopdf::{Object, dictionary};
+        let path = text_pdf("link-array", &[]);
+        let mut pdf = lopdf::Document::load(&path).unwrap();
+        let id = pdf.get_pages()[&1];
+        let link = pdf.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Link",
+            "Rect" => vec![72.into(), 650.into(), 172.into(), 700.into()],
+            "A" => dictionary! { "S" => "URI", "URI" => Object::string_literal("https://example.com/") },
+        });
+        for annotations in [None, Some(vec![]), Some(vec![Object::Reference(link)])] {
+            let has_link = annotations.as_ref().is_some_and(|a| !a.is_empty());
+            if let Some(array) = annotations {
+                pdf.get_object_mut(id).unwrap().as_dict_mut().unwrap().set("Annots", array);
+                pdf.save(&path).unwrap();
+            }
+            let doc = Document::open(&path, &Rotations::default()).unwrap();
+            let page = doc.page(0).unwrap();
+            let links = page.links();
+            if has_link {
+                assert_eq!(links.len(), 1);
+                assert_eq!(links[0].target, Target::Url("https://example.com/".into()));
+            } else {
+                assert!(links.is_empty());
+            }
+            assert!(page.text_boxes().is_empty() && page.highlights().is_empty());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn annotation_appearances_follow_crop_rotation_and_tile_clip() {
         use lopdf::{Document as PdfFile, Object, Stream, dictionary};
 
@@ -1411,6 +1462,29 @@ mod tests {
         let content: String =
             lines.iter().map(|(line, y)| format!("BT /F1 18 Tf 72 {y} Td ({line}) Tj ET\n")).collect();
         pdf(name, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", &content, None)
+    }
+
+    #[test]
+    fn whole_page_lines_match_character_highlights_after_rotation() {
+        let path = text_pdf("line-bounds", &[("Alpha beta", 700), ("Gamma delta", 650), ("Epsilon", 600)]);
+        let mut rotations = Rotations::default();
+        for _ in 0..4 {
+            let doc = TextDocument::open(&path, &rotations).unwrap();
+            let page = doc.page(0).unwrap();
+            let (units, rects) = page.boxes();
+            let layer = crate::selection::TextLayer::with_rotation(units, rects, page.rotation());
+            let lines = page.line_rects(0, layer.len());
+            let expected: Vec<_> = layer.rects(0..layer.len()).collect();
+            assert_eq!(lines.len(), expected.len());
+            for (line, precise) in lines.iter().zip(expected) {
+                assert!(
+                    line.min.distance(precise.min) < 1e-5 && line.max.distance(precise.max) < 1e-5,
+                    "{line:?} vs {precise:?}"
+                );
+            }
+            rotations.turn_page(0, true);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     /// Each unit of the page string gets its own box, also after the line breaks PDFKit

@@ -260,5 +260,19 @@ fn texture_budget_holds_with_a_single_tab() {
     let budget = Memory::Low.tuning().texture_budget;
     assert!(peak > budget / 2, "fixture did not exercise the texture cache: {peak} bytes");
     assert!(peak <= budget, "textures reached {peak} bytes with a {budget} byte budget");
+
+    // Let the final prefetch arrive before advancing the headless clock.
+    let page = h.app.stats().current_page;
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        h.frame(vec![]);
+    }
+    h.time += 6.0;
+    h.frame(vec![]);
+    let idle = h.app.stats();
+    assert!(idle.ready && idle.current_page == page);
+    assert!(idle.texture_bytes <= budget / 2, "idle textures {} bytes", idle.texture_bytes);
+    h.frame(vec![]);
+    assert!(h.app.stats().ready, "idle trim evicted visible tiles");
     let _ = std::fs::remove_dir_all(dir);
 }

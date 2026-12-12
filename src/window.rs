@@ -3,6 +3,7 @@
 
 use eframe::egui::ahash::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use eframe::egui::{
     self, Align2, CentralPanel, ColorImage, Context, FontId, Frame, Id, Key as KeyCode, Modifiers, PointerButton,
@@ -198,12 +199,16 @@ impl Window {
                 let snapshot = old.view.snapshot_job(layout, old.id, ctx.pixels_per_point());
                 let pages: Vec<u32> = snapshot.pages.iter().map(|p| p.page).collect();
                 old.text_boxes.retain_file_pages(&pages);
-                shared.renderer.snapshot(snapshot);
+                if old.snapshot.as_ref().is_some_and(|s| *s.job == snapshot) {
+                    old.pending_snapshot = None;
+                } else if old.pending_snapshot.as_deref() != Some(&snapshot) {
+                    let job = Arc::new(snapshot);
+                    old.pending_snapshot = Some(job.clone());
+                    shared.renderer.snapshot(job);
+                }
             } else {
                 old.text_boxes.clear_file();
             }
-            // Keep an existing fallback until the new snapshot succeeds. It is released
-            // with the parked tiles, or once sharp tiles cover the viewport on return.
             old.links.clear();
             old.text.clear();
             if let Some(search) = &mut old.search {
@@ -218,7 +223,7 @@ impl Window {
             self.parked = Some((old.id, ctx.input(|i| i.time) + PARK_SECONDS));
         }
         if let Some(doc) = expired {
-            self.suspend_search(doc);
+            self.release_background_resources(doc);
         }
         if self.active != index {
             self.visible_ready = false;
@@ -237,6 +242,8 @@ impl Window {
             return;
         }
         if let Some(snapshot) = &tab.snapshot
+            && let DocState::Ready(layout) = &tab.doc
+            && *snapshot.job == tab.view.snapshot_job(layout, tab.id, ctx.pixels_per_point())
             && let Some(texture) = snapshot_texture(ctx, snapshot)
         {
             tab.snapshot_texture = Some(texture);
@@ -257,19 +264,17 @@ impl Window {
     pub fn release_parked(&mut self, shared: &mut Shared) {
         if let Some((doc, _)) = self.parked.take() {
             shared.cache.evict_doc(doc);
-            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == doc)
-                && tab.snapshot.is_some()
-            {
-                tab.snapshot_texture = None;
-            }
-            self.suspend_search(doc);
+            self.release_background_resources(doc);
         }
     }
 
-    /// Stops the search worker of tab `doc`, which is in the background; its results stay.
-    fn suspend_search(&mut self, doc: DocId) {
-        if let Some(search) = self.tabs.iter_mut().find(|t| t.id == doc).and_then(|t| t.search.as_mut()) {
-            search.suspend();
+    /// Release the parked texture and search worker while retaining search results.
+    fn release_background_resources(&mut self, doc: DocId) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == doc) {
+            tab.snapshot_texture = None;
+            if let Some(search) = &mut tab.search {
+                search.suspend();
+            }
         }
     }
 
@@ -343,6 +348,7 @@ impl Window {
                 // A background tab here, so it holds no worker or page text.
                 let tab = &mut self.tabs[index];
                 tab.text_boxes.clear_file();
+                tab.snapshot_texture = None;
                 tab.links.clear();
                 tab.text.clear();
                 if let Some(search) = &mut tab.search {
@@ -1168,6 +1174,7 @@ impl Window {
                             layout,
                             view: &mut tab.view,
                             snapshot: &mut tab.snapshot_texture,
+                            snapshot_job: tab.snapshot.as_ref().map(|s| s.job.as_ref()),
                             cache: &mut shared.cache,
                             failed: &shared.failed,
                             links: &tab.links,
@@ -1183,7 +1190,9 @@ impl Window {
                         }
                         .show(ui, wants);
                         self.visible_ready = out.ready;
-                        if out.ready {
+                        // Keep small compressed fallbacks for repeat switches. Canvas
+                        // releases the decoded texture as soon as tiles cover the view.
+                        if out.ready && tab.snapshot.as_ref().is_some_and(|s| s.qoi.capacity() > 1024 * 1024) {
                             tab.snapshot = None;
                         }
                         if let Some(search) = &mut tab.search {
@@ -1266,7 +1275,7 @@ impl Window {
 }
 
 pub fn snapshot_texture(ctx: &Context, snapshot: &Snapshot) -> Option<TextureHandle> {
-    let [w, h] = snapshot.size.map(|v| v as usize);
+    let [w, h] = snapshot.job.size.map(|v| v as usize);
     // Decoded straight into the pixels egui uploads, rather than into bytes and then copied.
     let mut pixels: Vec<egui::Color32> = bytemuck::allocation::zeroed_vec(w * h);
     qoi::decode_to_buf(bytemuck::cast_slice_mut(&mut pixels), &snapshot.qoi).ok()?;
@@ -1372,6 +1381,7 @@ pub(crate) fn replace(
     tab.id = id;
     tab.restore = restore;
     tab.snapshot = None;
+    tab.pending_snapshot = None;
     tab.snapshot_texture = None;
     tab.links.clear();
     tab.text_boxes.clear_file();

@@ -229,7 +229,12 @@ fn thumbnails(
             let key = Key::Thumb { doc, page: page as u32, width: thumb_px };
             match cache.get(&key) {
                 Some(image) => grey::paint(painter, image, thumb),
-                None if !failed.contains(&key) => wants.thumbs.push(key),
+                None if !failed.contains(&key) => {
+                    if layout.estimated(page) {
+                        wants.thumbs.push(Key::Size { doc, page: page as u32 });
+                    }
+                    wants.thumbs.push(key);
+                }
                 None => {}
             }
             painter.rect_stroke(thumb, 0.0, Stroke::new(1.0_f32, palette.page_border), StrokeKind::Outside);

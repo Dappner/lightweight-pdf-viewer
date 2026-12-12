@@ -54,9 +54,102 @@ How many tiles are grey (`render_spike` gray mode, every page):
 
 In the session benchmark (`balanced`), texture memory when opening went 12.6 → 3.2 MB for a thesis, 25.2 → 6.3 MB for an exam supplement and 25.2 → 10.8 MB for lecture notes with figures; after a 3× zoom, 29.3 → 9.5 MB. Speed and process footprint were unchanged. The grey check costs 0.04 ms per 512 px tile.
 
-The texture budget stays 48 MB: once a long read fills it, it holds up to four times as many grey tiles instead of using less memory.
+Balanced allows 48 MiB per window while scrolling on macOS. The idle policy below can release older tiles when reading pauses.
 
 When upgrading egui-wgpu, diff `grey.wgsl` against the new `egui.wgsl` and the callback against its `Renderer`; the GPU test fails if they drift apart.
+
+### Compact tiles directly from the strip
+
+Uniform tiles now use a single colour on macOS as well as Linux. For other tiles the
+worker reads the strip directly, avoiding a temporary 1 MiB RGBA copy per full grey
+tile. ARM64 NEON loads 16 pixels at once with LD4, checks RGB equality and opacity,
+and stores the red channel. A colour or translucent pixel triggers the RGBA fallback.
+Other CPUs and partial vectors use portable Rust.
+
+On an M1 Pro, the headless session benchmark at 2× with the balanced preset gave
+these medians over three runs per build. The generated 100-page PDF repeated four
+letter pages with 46, 24, 4 and 45 lines of Helvetica and a large blue rectangle on
+the fourth page. One baseline run overlapped compilation and was slower than the
+other two, which both used 0.48 s of scrolling CPU.
+
+- CPU for 114 scroll steps fell from 0.48 to 0.37 s, or 0.92 to 0.68 s with all text selected.
+- Median time to sharp per scroll step fell from 3.6 to 2.8 ms.
+- Estimated textures immediately after zoom fell from 20.8 to 2.5 MB on the
+  solid-fill page. Both builds reached the 48 MB cache budget over a long scroll.
+  Headless process footprint showed no consistent reduction.
+
+### Reuse render strips during scrolling
+
+Each worker reuses one buffer across rows, then frees it after 50 ms of idle
+time. Empty render queues no longer wake sleeping workers. A completed row
+reaches the UI under one lock with one repaint request. Single tiles keep
+their own allocation so a small texture cannot retain a wide strip.
+
+Compared with the compact-tile build above on the same fixture, three-run
+medians for 114 scroll steps changed as follows.
+
+- Median time to sharp fell from 2.8 to 1.5 ms. CPU fell from 0.37 to 0.25 s.
+- With all text selected, CPU fell from 0.68 to 0.45 s. The benchmark waits
+  for sharp tiles only, so text extraction can still be running at phase end.
+- Median peak footprint across the session rose from 11.2 to 13.7 MB. After
+  the background wait it was 5.6 MB, previously 5.5 MB. Wider windows or
+  multiple render workers can hold more scratch memory during scrolling.
+
+Keyboard and menu zoom and layout changes now settle after 50 ms. Pinch and
+wheel zoom retain 150 ms to avoid redrawing intermediate scales. Keyboard zoom
+to sharp fell from 158.1 to 56.2 ms, mostly from the shorter wait. Key presses
+more than 50 ms apart can now render intermediate scales.
+
+### Read line bounds for fully selected pages
+
+For Select All and whole pages inside a drag, the worker caches the page string
+and PDFKit's selection bounds by line. A partial selection or pointer hit test
+requests the original UTF-16 character geometry. A queued request can be upgraded
+in place, and a late line result cannot replace a character layer. The line path
+falls back to individual characters when PDFKit returns no lines for nonblank text.
+
+On the same M1 Pro, `cargo bench --workspace --bench text_spike -- text.pdf`
+measured both methods on a generated 100-page letter document with 46 lines of
+Helvetica per page (3,387 UTF-16 units on average). Each pass opened its own
+documents, parsed every page, retained all results and reopened every 16 pages.
+All three runs took 0.69 s for character bounds and 0.19 s for line bounds.
+The text took 0.32 MB in both passes. Rectangle payload fell from 5.17 to
+0.07 MB. This compares PDFKit extraction alone. The viewer keeps a bounded
+cache and normally reads just the pages on screen.
+
+Two headless session runs per build on the mixed fixture above, alternating
+build order, measured 0.46–0.48 s of CPU before and 0.40 s after for 114
+steps with Select All. Peak cached text layers fell from 1.33–1.36 MB to
+0.09 MB. Peak process footprint in that phase was similar at 10.6–10.8 MB.
+
+### On-demand page sizes and annotation checks
+
+For macOS PDFs over 128 pages the worker reads eight page sizes up front. The
+eighth stands in for unknown pages. The canvas and thumbnail sidebar request
+exact sizes as needed, with two extra pages on either side of the canvas
+prefetch range measured after pixel work. Without that lookahead the first
+scroll through blank pages needed another UI frame per step. A jump replaces
+the pending work. Pages never approached incur no further sizing work.
+
+Mixed-size documents can change scrollbar proportions as new sizes arrive.
+The view anchors the reading position and updates a fitted zoom if it discovers
+a wider page. Short documents retain exact initial fit. Linux already has
+sizes from Poppler. On macOS, an absent or empty annotation array also skips
+the PDFKit page lookup for links and the geometry setup for editable overlays.
+
+The headless session benchmark on an M1 Pro (balanced, 2×) used two synthetic
+10,000-page PDFs with identical blank letter pages. One baseline run and two
+final runs per file measured the following.
+
+| Page tree | Time to first sharp view, before → after | Peak opening footprint, before → after |
+| --- | --- | --- |
+| All pages under the root | 3,786 → 74–96 ms | 37.4 → 7.9 MB |
+| 100 groups of 100 pages | 158 → 60–64 ms | 38.0 → 8.0 MB |
+
+The median page-down step stayed at 0.7 ms for both files. These are stress
+tests of page lookup. The 100-page mixed fixture used 0.26 s of scrolling CPU
+versus 0.25–0.26 s before, so there was no measurable CPU gain from skipping
+annotation lookups on that document.
 
 ## Tried and rejected
 
@@ -78,8 +171,61 @@ When upgrading egui-wgpu, diff `grey.wgsl` against the new `egui.wgsl` and the c
   PDF worker idle in 1,234 of 1,253 samples). The native benchmark below reproduced
   the stalls and verified the presentation change.
 - Thread QoS on battery power is unmeasured; see the TODO on `Renderer::spawn`.
-- Zooming waits a fixed 150 ms (`ZOOM_SETTLE` in `src/view.rs`) of the ~250 ms zoom-to-sharp on `balanced`. Shortening it throws away more renders during a slow pinch.
 - The snapshot's QOI encode runs on the render thread (TODO on `render_snapshot`).
+
+## Repeated searches and tab switches
+
+The find field waits 25 ms after typing when every page is in the worker's
+text cache. Otherwise it waits 100 ms. Restoring a search or evicting a page
+can leave a fully scanned document with missing text, so the worker tracks
+resident pages separately. Clearing the field takes effect immediately.
+
+A tab can reuse a compressed snapshot or a pending render when the document
+ID, output dimensions and every page placement match. A superseded result
+cannot replace a newer one. Once sharp tiles cover the viewport, each active
+tab keeps at most 1 MiB of compressed data and releases the decoded texture.
+This trades some resident memory for fewer CoreGraphics draws and QOI encodes.
+
+In the December 12 headless session at 2× with three generated 100-page PDFs
+(text, mixed and colour), median saved-text search fell from 101.3 to 26.0 ms
+with zero extractions. Median time to sharp across 20 tab switches fell from
+8.5 to 5.3 ms with first-frame coverage on all 20. Retained snapshots rose
+from 396 to 773 KiB. Peak process footprint during switching went from 14.0
+to 11.7 MB, excluding real GPU allocations. Switching CPU time varied from
+0.84 s in the first optimized run to 1.13 s with the final viewport check,
+against 1.17 s before. The CPU difference needs more runs to quantify.
+
+## Idle textures and queue allocations
+
+Low and Balanced schedule a one-time trim five seconds after the last new
+texture was inserted or used. The target is half the combined active budget.
+The cache protects each window's latest tiles, including the nearby prefetch
+region, and outstanding visible requests. Those protections can put it over
+the target. A mouse move over the same page doesn't restart the timer. The
+next scroll can use the entire budget immediately. Fast keeps its full budget.
+
+The headless session reports texture payload sizes from cache accounting.
+Its renderer drops texture uploads, so these numbers don't measure physical
+GPU or process memory. After scrolling, it allows prefetch to settle, pauses
+for six seconds, checks the page is still sharp and times Page Up.
+
+Two Balanced runs at 2× on the three generated 100-page PDFs above dropped
+from 48.0 to 23.5 MiB and from 47.8 to 23.1 MiB. Neither pause rendered any
+new tiles. Page Up was sharp in 0.2 and 0.1 ms. CPU time for 114 scroll steps
+was 0.23 and 0.26 s against 0.24 s before. This workload showed no consistent
+scrolling CPU improvement.
+
+Each window reuses its request buffers. The merged request list, awaited
+set, worker queue and deduplication sets also retain capacity. Visible requests
+across all windows still precede thumbnails and prefetch, with the focused
+window first within each category.
+
+Search builds an ordered index of counted, resident pages on the first text
+cache overflow. The farthest page from the current focus is always one of
+the two endpoints. Subsequent evictions take logarithmic time in the number
+of indexed pages. A new query clears eligibility until pages are counted
+again. A page larger than the budget bypasses storage without displacing
+other pages.
 
 ## Unfocused windows
 

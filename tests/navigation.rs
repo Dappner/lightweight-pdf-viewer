@@ -110,6 +110,34 @@ impl Harness {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn jumps_and_rotation_resolve_unseen_pages_of_a_long_mixed_document() {
+    let path = blank_pdf("mixed-sizes", 300);
+    let mut pdf = lopdf::Document::load(&path).unwrap();
+    let pages = pdf.get_pages();
+    for (number, width, height) in [(150, 1200, 420), (151, 400, 940), (300, 960, 1200)] {
+        let page = pdf.get_object_mut(pages[&number]).unwrap().as_dict_mut().unwrap();
+        page.set("MediaBox", vec![0.into(), 0.into(), width.into(), height.into()]);
+    }
+    pdf.save(&path).unwrap();
+    let mut h = Harness::new();
+    h.app.open(&h.ctx, path.clone());
+    h.wait(|s| s.page_count == 300 && s.ready);
+    h.press(Key::End);
+    h.wait(|s| s.current_page == 299 && s.ready);
+    h.app.run(&h.ctx, 0, Command::GoToPage);
+    h.frame(vec![]);
+    h.frame(vec![Event::Text("150".into())]);
+    h.press(Key::Enter);
+    h.wait(|s| s.current_page == 149 && s.ready);
+    h.press_with(Key::R, Modifiers::COMMAND);
+    h.wait(|s| s.rotation == 90 && s.current_page == 149 && s.ready);
+    h.press(Key::Home);
+    h.wait(|s| s.current_page == 0 && s.ready);
+    std::fs::remove_file(path).unwrap();
+}
+
 /// Home lands on the first page; paging down from there must move the current page on.
 #[test]
 fn paging_down_after_home_updates_the_current_page() {

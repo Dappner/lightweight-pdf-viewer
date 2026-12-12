@@ -4,6 +4,8 @@
 //! or a selection shows on it, so reading and scrolling cost nothing. Measured with
 //! `benches/text_spike.rs`: the first read of a page parses it (2–23 ms), its boxes then take
 //! 1–12 ms (1.5 µs a character), and a layer takes 10–85 KB.
+//! For a whole page in a selection, PDFKit can supply line bounds directly. The
+//! cached string and lines suffice until a pointer or partial range needs characters.
 //!
 //! The layers are read by a worker thread with its own PDFKit document, started when a page
 //! is wanted. It reopens the document every [`REOPEN_PAGES`] pages, as search does, and
@@ -31,8 +33,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use eframe::egui::ahash::{HashMap, HashSet};
-use eframe::egui::{self, Pos2};
+use eframe::egui::ahash::HashMap;
+use eframe::egui::{self, Pos2, Rect};
 
 use crate::engine::{TextDocument, autoreleasepool};
 use crate::layout::Rotations;
@@ -52,6 +54,28 @@ const LINGER: Duration = Duration::from_secs(2);
 /// A point on a page: the page, and fractions of it with a top-left origin.
 pub type At = (u32, Pos2);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    Lines,
+    Characters,
+}
+
+/// Whole pages need only line bounds to paint a selection. Keep the original
+/// string for copying, and upgrade on demand for pointer hit-testing.
+enum Layer {
+    Lines { text: String, rects: Vec<Rect> },
+    Characters(TextLayer),
+}
+
+impl Layer {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Lines { text, rects } => size_of::<Self>() + text.capacity() + rects.capacity() * size_of::<Rect>(),
+            Self::Characters(layer) => layer.bytes(),
+        }
+    }
+}
+
 /// Between the UI and the worker.
 #[derive(Default)]
 struct Inbox {
@@ -59,12 +83,12 @@ struct Inbox {
     /// The worker has exited: a new one is needed for more work.
     exited: bool,
     /// Pages whose layers are wanted, in the order asked for.
-    queue: Vec<u32>,
+    queue: Vec<(u32, Detail)>,
     /// The copy wanted, with its id; `None` cancels the one under way.
     copy: Option<(u64, Selection)>,
 
     // Results, taken by the UI.
-    read: Vec<(u32, TextLayer)>,
+    read: Vec<(u32, Detail, Layer)>,
     copied: Option<(u64, String)>,
 }
 
@@ -92,11 +116,11 @@ pub struct TextLayers {
     repaint: Option<crate::repaint::Repaint>,
     path: PathBuf,
     rotations: Rotations,
-    layers: HashMap<u32, TextLayer>,
+    layers: HashMap<u32, Layer>,
     /// Bytes `layers` hold.
     bytes: usize,
     /// Pages asked for whose layers haven't arrived.
-    requested: HashSet<u32>,
+    requested: HashMap<u32, Detail>,
     channel: Option<Channel>,
     selection: Option<Selection>,
     /// The latest action, until it resolves with the pointer released.
@@ -123,7 +147,7 @@ impl TextLayers {
             repaint: None,
             layers: HashMap::default(),
             bytes: 0,
-            requested: HashSet::default(),
+            requested: HashMap::default(),
             channel: None,
             selection: None,
             action: None,
@@ -134,7 +158,27 @@ impl TextLayers {
     }
 
     pub fn layer(&self, page: u32) -> Option<&TextLayer> {
-        self.layers.get(&page)
+        match self.layers.get(&page)? {
+            Layer::Characters(layer) => Some(layer),
+            Layer::Lines { .. } => None,
+        }
+    }
+
+    /// Returns None while the selection needs more precise geometry.
+    pub fn selected_rects(&self, page: u32, mut paint: impl FnMut(Rect)) -> Option<()> {
+        let selection = self.selection?;
+        match self.layers.get(&page)? {
+            Layer::Lines { rects, .. } if selection.covers_page(page) => {
+                rects.iter().copied().for_each(paint);
+            }
+            Layer::Lines { .. } => return None,
+            Layer::Characters(layer) => {
+                if let Some(range) = selection.range_on(page, layer.len()) {
+                    layer.rects(range).for_each(&mut paint);
+                }
+            }
+        }
+        Some(())
     }
 
     pub fn selection(&self) -> Option<Selection> {
@@ -163,10 +207,31 @@ impl TextLayers {
 
     /// Asks for `page`'s layer, if it isn't in or on its way.
     pub fn want(&mut self, ctx: &egui::Context, page: u32) {
-        if self.layers.contains_key(&page) || !self.requested.insert(page) {
+        self.request(ctx, page, Detail::Characters);
+    }
+
+    pub fn want_selection(&mut self, ctx: &egui::Context, page: u32) {
+        let whole = self.selection.is_some_and(|s| s.covers_page(page));
+        self.request(ctx, page, if whole { Detail::Lines } else { Detail::Characters });
+    }
+
+    fn request(&mut self, ctx: &egui::Context, page: u32, detail: Detail) {
+        if self.layer(page).is_some()
+            || self.requested.get(&page) == Some(&Detail::Characters)
+            || (detail == Detail::Lines && (self.layers.contains_key(&page) || self.requested.contains_key(&page)))
+        {
             return;
         }
-        self.send(ctx, |inbox| inbox.queue.push(page));
+        self.requested.insert(page, detail);
+        self.send(ctx, |inbox| {
+            // Upgrade a pending line request in place. An in-flight one is
+            // superseded when receive checks the requested detail.
+            if let Some(job) = inbox.queue.iter_mut().find(|job| job.0 == page) {
+                job.1 = detail;
+            } else {
+                inbox.queue.push((page, detail));
+            }
+        });
     }
 
     /// Takes in what the worker has done, resolving a waiting action. Returns whether
@@ -181,11 +246,14 @@ impl TextLayers {
             self.channel = None;
         }
         let changed = !read.is_empty() || copied.is_some();
-        for (page, layer) in read {
+        for (page, detail, layer) in read {
             // A request dropped in the meantime is dropped.
-            if self.requested.remove(&page) {
+            if self.requested.get(&page) == Some(&detail) {
+                self.requested.remove(&page);
                 self.bytes += layer.bytes();
-                self.layers.insert(page, layer);
+                if let Some(old) = self.layers.insert(page, layer) {
+                    self.bytes -= old.bytes();
+                }
             }
         }
         if let Some((id, text)) = copied
@@ -207,7 +275,7 @@ impl TextLayers {
         keep.extend(self.action.iter().flat_map(Action::pages));
         if let Some(channel) = &self.channel {
             let mut inbox = channel.0.lock().unwrap();
-            inbox.queue.retain(|p| {
+            inbox.queue.retain(|(p, _)| {
                 let kept = keep.contains(p);
                 if !kept {
                     self.requested.remove(p);
@@ -296,7 +364,7 @@ impl TextLayers {
         let Some(action) = self.action else { return };
         let resolved = match action {
             Action::Span { anchor, focus, unit } => {
-                let (Some(a), Some(f)) = (self.layers.get(&anchor.0), self.layers.get(&focus.0)) else { return };
+                let (Some(a), Some(f)) = (self.layer(anchor.0), self.layer(focus.0)) else { return };
                 let a = a.range_at(anchor.1, unit);
                 let f = f.range_at(focus.1, unit);
                 let caret = |page, index| Caret { page, index };
@@ -310,7 +378,7 @@ impl TextLayers {
                 }
             }
             Action::Extend(at) => {
-                let (Some(layer), Some(selection)) = (self.layers.get(&at.0), self.selection) else { return };
+                let (Some(layer), Some(selection)) = (self.layer(at.0), self.selection) else { return };
                 let focus = Caret { page: at.0, index: layer.range_at(at.1, Unit::Char).start };
                 Selection { focus, ..selection }
             }
@@ -329,11 +397,20 @@ impl TextLayers {
     pub fn copy(&mut self, ctx: &egui::Context) {
         let Some(selection) = self.selection.filter(|s| !s.is_empty()) else { return };
         self.copy_id += 1;
-        if selection.pages().all(|p| self.layers.contains_key(&p)) {
+        if selection
+            .pages()
+            .all(|p| self.layer(p).is_some() || (selection.covers_page(p) && self.layers.contains_key(&p)))
+        {
             let mut text = String::new();
             for p in selection.pages() {
-                let layer = &self.layers[&p];
-                append(&mut text, &selection.range_on(p, layer.len()).map(|r| layer.text(r)).unwrap_or_default());
+                match &self.layers[&p] {
+                    Layer::Lines { text: page, .. } => append(&mut text, page),
+                    Layer::Characters(layer) => {
+                        if let Some(range) = selection.range_on(p, layer.len()) {
+                            append(&mut text, &layer.text(range));
+                        }
+                    }
+                }
             }
             self.copied = Some(text);
             self.with_inbox(|inbox| inbox.copy = None);
@@ -416,7 +493,7 @@ struct Copying {
 }
 
 enum Job {
-    Read(u32),
+    Read((u32, Detail)),
     CopyPage,
 }
 
@@ -468,10 +545,10 @@ impl Worker {
             };
             let Some(job) = job else { break };
             match job {
-                Job::Read(page) => {
+                Job::Read((page, detail)) => {
                     // Each page in its own pool, so what PDFKit autoreleases goes with it.
-                    let layer = autoreleasepool(|| self.layer(page));
-                    channel.0.lock().unwrap().read.push((page, layer));
+                    let layer = autoreleasepool(|| self.layer(page, detail));
+                    channel.0.lock().unwrap().read.push((page, detail, layer));
                     self.repaint.request();
                 }
                 Job::CopyPage => {
@@ -514,16 +591,27 @@ impl Worker {
         self.doc.as_ref()
     }
 
-    fn layer(&mut self, page: u32) -> TextLayer {
-        let Some(page) = self.doc().and_then(|d| d.page(page)) else { return TextLayer::empty() };
+    fn layer(&mut self, page: u32, detail: Detail) -> Layer {
+        let Some(page) = self.doc().and_then(|d| d.page(page)) else { return Layer::Characters(TextLayer::empty()) };
+        if detail == Detail::Lines {
+            let text = page.text().unwrap_or_default();
+            let len = text.encode_utf16().count() as u32;
+            let rects = if len == 0 { vec![] } else { page.line_rects(0, len) };
+            if !rects.is_empty() || text.trim().is_empty() {
+                return Layer::Lines { text, rects };
+            }
+        }
         let rotation = page.rotation();
         let (units, rects) = page.boxes();
-        TextLayer::with_rotation(units, rects, rotation)
+        Layer::Characters(TextLayer::with_rotation(units, rects, rotation))
     }
 
     /// The selected text of `page`.
     fn text(&mut self, page: u32, selection: Selection) -> String {
         let Some(text) = self.doc().and_then(|d| d.page(page)).and_then(|p| p.text()) else { return String::new() };
+        if selection.covers_page(page) {
+            return text;
+        }
         let units: Vec<u16> = text.encode_utf16().collect();
         selection
             .range_on(page, units.len() as u32)
@@ -535,6 +623,30 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_line_bounds_cannot_satisfy_a_character_request() {
+        let ctx = egui::Context::default();
+        let mut text = TextLayers::new(PathBuf::new(), Rotations::default());
+        let channel = Arc::new((Mutex::new(Inbox::default()), Condvar::new()));
+        text.channel = Some(channel.clone());
+        text.select_all(1);
+        text.want_selection(&ctx, 0);
+        let lines = Layer::Lines { text: "old".into(), rects: vec![] };
+        let (page, detail) = channel.0.lock().unwrap().queue.pop().unwrap();
+        text.want(&ctx, page);
+        text.want_selection(&ctx, page);
+        channel.0.lock().unwrap().read.push((page, detail, lines));
+        text.receive();
+        assert_eq!(text.bytes(), 0);
+        let mut inbox = channel.0.lock().unwrap();
+        assert!(matches!(inbox.queue.as_slice(), [(0, Detail::Characters)]));
+        inbox.read.push((page, Detail::Characters, Layer::Characters(TextLayer::empty())));
+        drop(inbox);
+        text.receive();
+        assert!(text.layer(page).is_some());
+        assert!(text.requested.is_empty());
+    }
 
     #[test]
     fn pages_go_on_separate_lines() {
