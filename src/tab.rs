@@ -77,6 +77,7 @@ pub struct View {
     pub render_zoom_at: f64,
     pub offset: Vec2,
     pub pending_offset: Option<Vec2>,
+    pub(crate) scroll_direction: std::cmp::Ordering,
     /// Screen rect of the page canvas in the last frame.
     pub viewport: Rect,
     /// The page being read: the one last navigated to until you scroll, and otherwise the
@@ -136,6 +137,7 @@ impl Default for View {
             render_zoom_at: 0.0,
             offset: Vec2::ZERO,
             pending_offset: None,
+            scroll_direction: std::cmp::Ordering::Equal,
             viewport: Rect::NOTHING,
             current_page: 0,
             landed_page: None,

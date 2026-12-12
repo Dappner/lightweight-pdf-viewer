@@ -6,6 +6,183 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The latest memory pressure reported by the operating system.
+#[derive(Copy, Eq, PartialEq, Debug, Clone)]
+pub enum Pressure {
+    Normal,
+    Warning,
+    Critical,
+}
+
+/// Receives native pressure changes, including while the UI is idle.
+/// Other platforms currently always report normal pressure.
+pub struct PressureMonitor {
+    #[cfg(target_os = "macos")]
+    state: std::sync::Arc<pressure::State>,
+    #[cfg(target_os = "macos")]
+    source: std::sync::Arc<dispatch2::DispatchRetained<dispatch2::DispatchSource>>,
+}
+
+impl PressureMonitor {
+    pub fn new(ctx: &eframe::egui::Context) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            pressure::monitor(ctx)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = ctx;
+            Self {}
+        }
+    }
+
+    pub fn level(&self) -> Pressure {
+        #[cfg(target_os = "macos")]
+        {
+            self.state.level()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Pressure::Normal
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for PressureMonitor {
+    fn drop(&mut self) {
+        self.source.cancel();
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+mod pressure {
+    use super::Pressure;
+    use eframe::egui::{Context, ViewportId};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    pub(super) struct State {
+        level: AtomicU8,
+        ctx: Context,
+    }
+
+    impl State {
+        fn new(ctx: &Context) -> Self {
+            Self { level: AtomicU8::new(0), ctx: ctx.clone() }
+        }
+
+        pub(super) fn level(&self) -> Pressure {
+            match self.level.load(Ordering::Relaxed) {
+                2 => Pressure::Critical,
+                1 => Pressure::Warning,
+                _ => Pressure::Normal,
+            }
+        }
+
+        fn update(&self, flags: usize) {
+            // Events may be coalesced: the most severe reported level wins.
+            let level = if flags & 4 != 0 {
+                2
+            } else if flags & 2 != 0 {
+                1
+            } else if flags & 1 != 0 {
+                0
+            } else {
+                return;
+            };
+            if self.level.swap(level, Ordering::Relaxed) != level {
+                self.ctx.request_repaint_of(ViewportId::ROOT);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn monitor(ctx: &Context) -> super::PressureMonitor {
+        use dispatch2::{DispatchObject, DispatchSource};
+        use std::sync::Arc;
+
+        let state = Arc::new(State::new(ctx));
+        // SAFETY: the static is libdispatch's memory-pressure source type; this type
+        // requires handle 0 and accepts precisely the normal/warning/critical mask.
+        let source = Arc::new(unsafe {
+            DispatchSource::new(
+                std::ptr::addr_of!(dispatch2::_dispatch_source_type_memorypressure).cast_mut(),
+                0,
+                1 | 2 | 4,
+                None,
+            )
+        });
+        let weak_source = Arc::downgrade(&source);
+        let weak_state = Arc::downgrade(&state);
+        let handler = block2::RcBlock::new(move || {
+            if let (Some(source), Some(state)) = (weak_source.upgrade(), weak_state.upgrade()) {
+                state.update(source.data());
+            }
+        });
+        // SAFETY: libdispatch copies the block. Its captures are thread-safe weak
+        // references, and upgrading keeps both objects alive throughout the callback.
+        // Neither capture owns the source, so the handler cannot form a retain cycle.
+        unsafe { source.set_event_handler_with_block(block2::RcBlock::as_ptr(&handler)) };
+        source.activate();
+        super::PressureMonitor { state, source }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn dropping_monitor_releases_source_and_state() {
+            let monitor = super::super::PressureMonitor::new(&Context::default());
+            let source = std::sync::Arc::downgrade(&monitor.source);
+            let state = std::sync::Arc::downgrade(&monitor.state);
+            drop(monitor);
+            assert!(source.upgrade().is_none());
+            assert!(state.upgrade().is_none());
+        }
+
+        #[test]
+        fn transitions_and_coalesced_events() {
+            let state = State::new(&Context::default());
+            assert_eq!(state.level(), Pressure::Normal);
+            for (flags, expected) in
+                [(2, Pressure::Warning), (7, Pressure::Critical), (0, Pressure::Critical), (1, Pressure::Normal)]
+            {
+                state.update(flags);
+                assert_eq!(state.level(), expected);
+            }
+        }
+
+        #[test]
+        fn changes_wake_root_viewport() {
+            use std::sync::{Arc, Mutex};
+            let ctx = Context::default();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let received = requests.clone();
+            ctx.set_request_repaint_callback(move |request| received.lock().unwrap().push(request.viewport_id));
+            // Consume egui's initial repaint requests so this models an idle UI.
+            for _ in 0..3 {
+                let _ = ctx.run(Default::default(), |_| {});
+            }
+            requests.lock().unwrap().clear();
+            let state = State::new(&ctx);
+            state.update(2);
+            assert_eq!(*requests.lock().unwrap(), [ViewportId::ROOT]);
+        }
+
+        #[test]
+        fn repeated_levels_and_empty_events_do_not_repaint() {
+            let ctx = Context::default();
+            ctx.set_request_repaint_callback(|_| panic!("unchanged pressure requested repaint"));
+            let state = State::new(&ctx);
+            state.update(0);
+            state.update(1);
+            assert_eq!(state.level(), Pressure::Normal);
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Memory {

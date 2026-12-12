@@ -21,7 +21,7 @@ use crate::finder;
 use crate::grey::{GreyTexture, Texture};
 use crate::history::{self, History};
 use crate::layout::{DocLayout, PageLayout};
-use crate::memory::Memory;
+use crate::memory::{Memory, Pressure, PressureMonitor};
 use crate::menu;
 use crate::renderer::{DocId, Key, Output, Pixels, Renderer};
 use crate::search_index::Limits;
@@ -55,6 +55,8 @@ pub struct State {
     quitting: bool,
     /// Texture budget per window.
     texture_budget: usize,
+    monitor: PressureMonitor,
+    pressure: Pressure,
     /// What each window wanted rendered in its latest frame, by serial.
     wants: HashMap<u64, Wants>,
     render_requests: Vec<Key>,
@@ -282,6 +284,8 @@ impl State {
             next_serial: 1,
             quitting: false,
             texture_budget: tuning.texture_budget,
+            monitor: PressureMonitor::new(ctx),
+            pressure: Pressure::Normal,
             wants: HashMap::default(),
             render_requests: Vec::new(),
             awaited: HashSet::default(),
@@ -695,7 +699,9 @@ impl State {
             Command::SetMemory(memory) => {
                 let tuning = memory.tuning();
                 self.texture_budget = tuning.texture_budget;
-                self.shared.prefetch = tuning.prefetch;
+                if self.pressure == Pressure::Normal {
+                    self.shared.prefetch = tuning.prefetch;
+                }
                 self.shared.config.memory = memory;
                 self.shared.config.save();
             }
@@ -810,8 +816,23 @@ impl State {
 }
 
 impl State {
+    fn apply_pressure(&mut self, ctx: &Context, level: Pressure) {
+        if level == self.pressure {
+            return;
+        }
+        self.pressure = level;
+        self.shared.prefetch = match level {
+            Pressure::Normal => self.shared.config.memory.tuning().prefetch,
+            Pressure::Warning | Pressure::Critical => 0.0,
+        };
+        // Each window must refresh which tiles it protects, including a
+        // stationary window whose previous frame covered a prefetch margin.
+        self.repaint_all(ctx);
+    }
+
     /// One frame of window `w`: the work shared by all windows, then the window itself.
     fn pass(&mut self, ctx: &Context, w: usize) {
+        self.apply_pressure(ctx, self.monitor.level());
         self.receive(ctx);
         self.windows[w].expire_parked(ctx, &mut self.shared);
         let serial = self.windows[w].serial;
@@ -912,9 +933,16 @@ impl State {
         // gives up the rest and shows its snapshot when switched back to instead.
         self.shared.cache.set_budget(self.texture_budget * showing);
         self.awaited.clear();
-        self.awaited.extend(self.wants.values().flat_map(|w| w.visible.iter().copied()));
-        let (delay, target) =
-            self.shared.cache.idle_target(ctx.input(|i| i.time), self.shared.config.memory != Memory::Fast);
+        self.awaited.extend(self.wants.values().flat_map(|w| w.visible.iter().chain(&w.thumbs).copied()));
+        let (delay, target) = self.shared.cache.idle_target(
+            ctx.input(|i| i.time),
+            self.pressure == Pressure::Normal && self.shared.config.memory != Memory::Fast,
+        );
+        let target = match self.pressure {
+            Pressure::Normal => target,
+            Pressure::Warning => target / 2,
+            Pressure::Critical => 0,
+        };
         if let Some(seconds) = delay {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(seconds));
         }
@@ -937,6 +965,9 @@ impl State {
         // Keep category priority across windows, then focused-window priority within each
         // category. Iterate directly so no ordering or intermediate Wants vectors are needed.
         for category in 0..3 {
+            if category == 2 && self.pressure != Pressure::Normal {
+                break;
+            }
             for window in self
                 .windows
                 .iter()
@@ -1347,6 +1378,35 @@ mod tests {
         state.shared.failed.insert(tile(doc));
         state.windows[0].activate(&ctx, &mut state.shared, 0);
         assert!(!state.shared.failed.contains(&tile(doc)));
+    }
+
+    #[test]
+    fn pressure_trims_offscreen_textures_and_restores_prefetch() {
+        let (ctx, mut state, doc) = app();
+        state.texture_budget = 16;
+        let cache = &mut state.shared.cache;
+        cache.begin_frame(0);
+        cache.get(&tile(doc));
+        for other in 10..13 {
+            let texture =
+                ctx.load_texture("old", ColorImage::filled([1, 1], Default::default()), TextureOptions::LINEAR);
+            cache.insert(tile(other), Texture::Egui(texture), 4);
+        }
+        let ahead = tile(100);
+        state.wants.entry(0).or_default().prefetch.push(ahead);
+        state.apply_pressure(&ctx, Pressure::Warning);
+        state.request_renders(&ctx);
+        assert_eq!(state.shared.prefetch, 0.0);
+        assert!(state.render_requests.is_empty());
+        assert_eq!(state.shared.cache.bytes(), 8);
+        state.apply_pressure(&ctx, Pressure::Critical);
+        state.request_renders(&ctx);
+        assert_eq!(state.shared.cache.bytes(), 4);
+        assert!(state.shared.cache.contains(&tile(doc)));
+        state.apply_pressure(&ctx, Pressure::Normal);
+        state.request_renders(&ctx);
+        assert_eq!(state.shared.prefetch, state.shared.config.memory.tuning().prefetch);
+        assert_eq!(state.render_requests, [ahead]);
     }
 
     #[test]

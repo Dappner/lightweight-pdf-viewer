@@ -35,6 +35,7 @@ serde_json = "1.0.151"
 wgpu = { version = "27.0.1", default-features = false, features = ["metal"] }
 # The process footprint shown in Settings.
 libc = "0.2.189"
+dispatch2 = { version = "0.3.1", default-features = false, features = ["std", "block2"] }
 block2 = { version = "0.6.2", default-features = false, features = ["std"] }
 objc2 = { version = "0.6.4", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSCell", "NSMenu", "NSMenuItem", "NSApplication", "NSResponder", "NSEvent", "NSFont", "NSColor", "NSPrintInfo", "NSPrintOperation", "NSView", "NSWindow", "NSScreen", "objc2-core-foundation"] }

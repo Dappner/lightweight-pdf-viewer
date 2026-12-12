@@ -57,6 +57,27 @@ pub fn fit_width_zoom(layout: &DocLayout, viewport_width: f32) -> f32 {
 }
 
 impl View {
+    /// Keep the leading margin across worker repaints. After a long jump or
+    /// zoom either direction is plausible, so warm both sides again.
+    fn prefetch_area(&mut self, screen: Rect, top: f32, ahead: f32) -> Rect {
+        use std::cmp::Ordering;
+        let delta = top - self.offset.y;
+        if self.zoom != self.render_zoom || delta.abs() > screen.height() * 1.5 {
+            self.scroll_direction = Ordering::Equal;
+        } else if delta.abs() >= 1.0 {
+            self.scroll_direction = delta.total_cmp(&0.0);
+        }
+        let margin = screen.height() * ahead;
+        let mut area = screen;
+        if self.scroll_direction != Ordering::Greater {
+            area.min.y -= margin;
+        }
+        if self.scroll_direction != Ordering::Less {
+            area.max.y += margin;
+        }
+        area
+    }
+
     fn content_width(&self, layout: &DocLayout, zoom: f32) -> f32 {
         layout.content_size(zoom, self.viewport.width()).x
     }
@@ -336,7 +357,7 @@ impl Canvas<'_> {
             let origin = ui.max_rect().min.to_vec2();
             let painter = ui.painter();
             let screen_viewport = viewport.translate(origin);
-            let prefetch = screen_viewport.expand2(vec2(0.0, viewport.height() * prefetch));
+            let prefetch = view.prefetch_area(screen_viewport, viewport.top(), prefetch);
             // Under the links, which take clicks before it; drags are its alone. Clear of the
             // sidebar's resize handle, which reaches into the canvas and was laid out first.
             let grab = ui.style().interaction.resize_grab_radius_side;
@@ -1315,6 +1336,23 @@ fn tiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetch_follows_scroll_reversal_and_resets_on_a_jump() {
+        let mut view = View::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 100.0));
+        let area = |v: &mut View, top| {
+            let r = v.prefetch_area(screen, top, 0.5);
+            v.offset.y = top;
+            (r.top(), r.bottom())
+        };
+        assert_eq!(area(&mut view, 0.0), (-50.0, 150.0));
+        assert_eq!(area(&mut view, 90.0), (0.0, 150.0));
+        assert_eq!(area(&mut view, 90.0), (0.0, 150.0));
+        assert_eq!(area(&mut view, 80.0), (-50.0, 100.0));
+        assert_eq!(area(&mut view, 900.0), (-50.0, 150.0));
+        assert_eq!(view.prefetch_area(screen, 890.0, 0.0), screen);
+    }
 
     #[test]
     fn places_round_trip() {

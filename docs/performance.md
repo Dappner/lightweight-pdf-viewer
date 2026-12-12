@@ -227,6 +227,22 @@ of indexed pages. A new query clears eligibility until pages are counted
 again. A page larger than the budget bypasses storage without displacing
 other pages.
 
+## Scrolling and macOS memory pressure
+
+When scrolling vertically, the canvas requests extra tiles in the direction
+of travel only. A reversal switches sides immediately. A jump longer than
+1.5 screen heights or a changing zoom restores both margins. A render worker
+rechecks each row after drawing, before it converts or copies any pixels.
+Cancelled tiles release their busy flag under the same lock so a reversal
+can request them immediately.
+
+On macOS, a libdispatch memory pressure source wakes the root viewport when
+the pressure level changes. Warning pauses prefetch and targets half the
+active cache budget. Critical releases all unprotected textures. Both protect
+visible and awaited tiles and thumbnails across windows. Normal restores the
+selected preset. The tests simulate transitions and verify the native source
+lifecycle without forcing the system into low memory.
+
 ## Unfocused windows
 
 Open windows retain their rendered pages under every memory preset. Losing keyboard

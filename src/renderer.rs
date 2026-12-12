@@ -27,7 +27,7 @@ use crate::text_boxes::{Highlight, TextBox};
 pub type DocId = u64;
 
 /// Tile edge length in physical pixels. A row of adjacent tiles is drawn at once (see
-/// [`render_tiles`]), so smaller tiles would not add draws, only textures to upload and track.
+/// [`render_tiles_current`]), so smaller tiles would not add draws, only textures to upload and track.
 pub const TILE: u32 = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -445,10 +445,6 @@ fn worker(shared: &(Mutex<Queue>, Condvar), ctx: &egui::Context, pages_per_open:
         };
 
         let out = Delivery { shared, ctx };
-        let mine = match &work {
-            Work::Render(batch) => batch.clone(),
-            Work::Control(_) => vec![],
-        };
         let doc_id = work.doc();
         let pages = work.pages();
         // CoreGraphics may autorelease internally; drain per job so nothing piles up on
@@ -492,11 +488,6 @@ fn worker(shared: &(Mutex<Queue>, Condvar), ctx: &egui::Context, pages_per_open:
                 }
             }
         });
-        // Skipped keys never produce an output.
-        let mut q = lock.lock().unwrap();
-        for k in &mine {
-            q.busy.remove(k);
-        }
     }
 }
 
@@ -505,6 +496,18 @@ fn worker(shared: &(Mutex<Queue>, Condvar), ctx: &egui::Context, pages_per_open:
 struct Delivery<'a> {
     shared: &'a (Mutex<Queue>, Condvar),
     ctx: &'a egui::Context,
+}
+
+impl Queue {
+    // A request that comes back after cancellation must be free to queue
+    // immediately. A later batch cleanup could erase a new worker's claim.
+    fn keep_or_cancel(&mut self, key: &Key) -> bool {
+        if self.current.contains(key) {
+            return true;
+        }
+        self.busy.remove(key);
+        false
+    }
 }
 
 impl Delivery<'_> {
@@ -527,6 +530,12 @@ impl Delivery<'_> {
         if let Some(viewport) = viewport {
             self.ctx.request_repaint_of(viewport);
         }
+    }
+
+    /// Sample a whole drawn row under one lock, before copying or converting its tiles.
+    fn retain_wanted(&self, run: &mut Vec<Key>) {
+        let mut q = self.shared.0.lock().unwrap();
+        run.retain(|key| q.keep_or_cancel(key));
     }
 
     /// Whether the UI still wants `key`; a batch skips it otherwise.
@@ -556,7 +565,7 @@ fn run(doc: &Document, doc_id: DocId, work: Work, out: &Delivery, strip: &mut Ve
             let mut keys = batch.into_iter().peekable();
             while let Some(key) = keys.next() {
                 // A peeked key may have become obsolete while drawing the previous strip.
-                if !out.wanted(&key) {
+                if !out.shared.0.lock().unwrap().keep_or_cancel(&key) {
                     continue;
                 }
                 match key {
@@ -577,7 +586,8 @@ fn run(doc: &Document, doc_id: DocId, work: Work, out: &Delivery, strip: &mut Ve
                         while let Some(next) = keys.next_if(|k| next_in_row(run[run.len() - 1], *k) && out.wanted(k)) {
                             run.push(next);
                         }
-                        match render_tiles(&page, &run, strip) {
+                        match render_tiles_current(&page, &mut run, strip, |run| out.retain_wanted(run)) {
+                            Some(tiles) if tiles.is_empty() => {}
                             Some(tiles) => out.send_all(doc_id, tiles),
                             None => out.send_all(doc_id, run.into_iter().map(Output::Failed)),
                         }
@@ -600,7 +610,17 @@ fn next_in_row(prev: Key, next: Key) -> bool {
 /// Renders a run of adjacent tiles in a row (see [`next_in_row`]) with one draw, sliced into
 /// tiles. CoreGraphics walks the whole page's content however small the clip, so a draw per
 /// tile cost 1.6-2.8x as much per page (`cargo bench --bench render_spike`).
+#[cfg(test)]
 fn render_tiles(page: &Page, run: &[Key], strip: &mut Vec<Color32>) -> Option<Vec<Output>> {
+    render_tiles_current(page, &mut run.to_vec(), strip, |_| {})
+}
+
+fn render_tiles_current(
+    page: &Page,
+    run: &mut Vec<Key>,
+    strip: &mut Vec<Color32>,
+    after_draw: impl FnOnce(&mut Vec<Key>),
+) -> Option<Vec<Output>> {
     let (Key::Tile { scale, tx, ty, .. }, Some(&Key::Tile { tx: last, .. })) = (run[0], run.last()) else {
         return None;
     };
@@ -612,7 +632,8 @@ fn render_tiles(page: &Page, run: &[Key], strip: &mut Vec<Color32>) -> Option<Ve
     // A single tile may become the texture itself. Never transfer a wider strip's
     // allocation to it, even if the visible slice would fit.
     let mut single = Vec::new();
-    let strip = if run.len() == 1 { &mut single } else { strip };
+    let single_tile = run.len() == 1;
+    let strip = if single_tile { &mut single } else { strip };
     if strip.len() < len {
         // Release the previous allocation before requesting a larger one.
         drop(std::mem::take(strip));
@@ -625,13 +646,15 @@ fn render_tiles(page: &Page, run: &[Key], strip: &mut Vec<Color32>) -> Option<Ve
         [page_px[0] as f64, page_px[1] as f64],
         [-(origin[0] as f64), -(origin[1] as f64)],
     )?;
+    after_draw(run);
     let [w, h] = [w as usize, h as usize];
-    if let [key] = *run {
+    if single_tile && let [key] = *run.as_slice() {
         return Some(vec![Output::Image { key, size: [w, h], pixels: Pixels::tile(single) }]);
     }
     let tile = TILE as usize;
-    let tiles = run.iter().enumerate().map(|(i, &key)| {
-        let x = i * tile;
+    let tiles = run.iter().map(|&key| {
+        let Key::Tile { tx: tile_x, .. } = key else { unreachable!() };
+        let x = (tile_x - tx) as usize * tile;
         let tw = tile.min(w - x);
         let pixels = Pixels::from_strip(&strip[..len], w, x, tw);
         Output::Image { key, size: [tw, h], pixels }
@@ -670,6 +693,60 @@ fn render_snapshot(doc: &Document, job: &SnapshotJob) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_draw_cancellation_releases_only_cancelled_claims() {
+        let shared = (Mutex::new(Queue::default()), Condvar::new());
+        let ctx = egui::Context::default();
+        let out = Delivery { shared: &shared, ctx: &ctx };
+        let keys = [0, 1, 2].map(|tx| Key::Tile { doc: 1, page: 0, scale: 256, tx, ty: 0 });
+        {
+            let mut q = shared.0.lock().unwrap();
+            q.busy.extend(keys);
+            q.current.insert(keys[1]);
+        }
+        let mut run = keys.to_vec();
+        out.retain_wanted(&mut run);
+        assert_eq!(run, [keys[1]]);
+        {
+            let mut q = shared.0.lock().unwrap();
+            assert_eq!(q.busy.len(), 1);
+            assert!(q.busy.contains(&keys[1]));
+            assert!(q.busy.insert(keys[0]), "a cancelled tile can be requested again");
+        }
+        out.send_all(1, run.into_iter().map(Output::Failed));
+        let q = shared.0.lock().unwrap();
+        assert!(q.busy.contains(&keys[0]));
+        assert!(!q.busy.contains(&keys[1]));
+        assert!(!q.busy.contains(&keys[2]));
+        assert_eq!(q.done.len(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn post_draw_cancellation_skips_tiles_and_preserves_strip_offsets() {
+        let path = std::env::temp_dir().join(format!("lightweight-pdf-cancel-{}.png", std::process::id()));
+        let mut rgba = vec![255; 1536 * 4];
+        rgba[512 * 4..1024 * 4].as_chunks_mut::<4>().0.fill([255, 0, 0, 255]);
+        write_png(path.to_str().unwrap(), &rgba, 1536, 1);
+        let doc = Document::open(&path, &Rotations::default()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let page = doc.page(0).unwrap();
+        let keys = [0, 1, 2].map(|tx| Key::Tile { doc: 1, page: 0, scale: 256, tx, ty: 0 });
+        let mut strip = Vec::new();
+        let tiles = render_tiles_current(&page, &mut keys.to_vec(), &mut strip, |run| {
+            assert_eq!(run.len(), 3);
+            run.retain(|key| *key == keys[1]);
+        })
+        .unwrap();
+        assert!(
+            matches!(tiles.as_slice(), [Output::Image { key, pixels: Pixels::Solid(Color32::RED), .. }] if *key == keys[1])
+        );
+        for mut run in [vec![keys[0]], keys.to_vec()] {
+            let tiles = render_tiles_current(&page, &mut run, &mut strip, Vec::clear).unwrap();
+            assert!(tiles.is_empty());
+        }
+    }
 
     #[test]
     fn wanted_queue_reuses_storage_and_replaces_stale_work() {
