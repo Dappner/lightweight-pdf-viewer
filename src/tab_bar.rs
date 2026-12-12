@@ -11,8 +11,8 @@
 //! rotate the pages.
 
 use eframe::egui::{
-    Align2, Button, CornerRadius, CursorIcon, FontId, LayerId, Order, Painter, Popup, Pos2, Rect, Response, Sense,
-    Stroke, Ui, Vec2, ViewportCommand, pos2, text::LayoutJob, vec2,
+    Button, CornerRadius, CursorIcon, FontId, LayerId, Order, Painter, Popup, Pos2, Rect, Response, Sense, Stroke, Ui,
+    Vec2, ViewportCommand, pos2, text::LayoutJob, vec2,
 };
 
 use crate::app::Command;
@@ -305,14 +305,26 @@ pub fn show(
         if annotate_button(ui, annotate, view_menu.annotating, palette) {
             action = Some(Action::Run(Command::ToggleAnnotate));
         }
-        let painter = ui.painter();
-        painter.text(
-            pos2(annotate.left() - 6.0, plus_center.y),
-            Align2::RIGHT_CENTER,
-            status,
-            FontId::proportional(12.0),
-            palette.text_weak,
+        // The page and zoom, which also open Go to Page.
+        let galley = ui.painter().layout_no_wrap(status, FontId::proportional(12.0), palette.text_weak);
+        let text = Rect::from_min_size(
+            pos2(annotate.left() - 6.0 - galley.size().x, plus_center.y - galley.size().y / 2.0),
+            galley.size(),
         );
+        // A long status (why a save failed, say) reaches over the tabs: they keep their clicks.
+        let mut target = text.expand2(vec2(5.0, 4.0));
+        target.min.x = target.min.x.max(plus.right() + 4.0).min(target.max.x);
+        let response = ui
+            .interact(target, ui.id().with("status"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Go to Page (⌥⌘G)");
+        if response.hovered() {
+            widgets::shade_open(ui, response.rect, palette);
+        }
+        ui.painter().galley(text.min, galley, palette.text_weak);
+        if response.clicked() {
+            action = Some(Action::Run(Command::GoToPage));
+        }
     }
 
     action

@@ -10,8 +10,10 @@ mod engine;
 mod find_bar;
 #[cfg(target_os = "macos")]
 pub mod finder;
+mod go_to;
 pub mod grey;
 pub mod history;
+mod jumps;
 mod layout;
 pub mod memory;
 #[cfg(target_os = "macos")]
@@ -33,6 +35,7 @@ mod theme;
 #[cfg(target_os = "macos")]
 pub mod titlebar;
 mod view;
+mod watch;
 mod widgets;
 mod window;
 
