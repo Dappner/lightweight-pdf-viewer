@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use eframe::egui::{Color32, Painter, Rect, TextureHandle, TextureId, pos2};
-use eframe::epaint::{Mesh, Vertex};
+use eframe::epaint::Vertex;
 use egui_wgpu::{CallbackResources, CallbackTrait, RenderState, ScreenDescriptor, wgpu};
 
 /// Whether grey tiles are drawn: headless (tests, benchmarks) nothing draws them, so their
@@ -76,7 +76,7 @@ pub fn paint_part(painter: &Painter, image: Image, rect: Rect, uv: Rect, tint: C
         ),
         Image::Egui(id) => painter.image(id, rect, uv, tint),
         Image::Grey(texture) => {
-            let tile = Tile { texture, rect, uv, tint, slot: AtomicU32::new(0) };
+            let tile = Batch { tiles: vec![Tile { texture, rect, uv, tint }], slot: AtomicU32::new(0) };
             painter.add(egui_wgpu::Callback::new_paint_callback(rect, tile))
         }
     };
@@ -344,11 +344,37 @@ struct Tile {
     rect: Rect,
     uv: Rect,
     tint: Color32,
+}
+
+/// Consecutive grey page tiles share one callback and pipeline setup. Flush
+/// before any other image so that fallback and current tiles stay in order.
+#[derive(Default)]
+pub(crate) struct Batch {
+    tiles: Vec<Tile>,
     /// Where its vertices start in this frame's vertex buffer, set in `prepare`.
     slot: AtomicU32,
 }
 
-impl CallbackTrait for Tile {
+impl Batch {
+    pub fn push(&mut self, painter: &Painter, image: Image, rect: Rect) {
+        match image {
+            Image::Grey(texture) => self.tiles.push(Tile { texture, rect, uv: UV, tint: Color32::WHITE }),
+            other => {
+                self.flush(painter);
+                paint(painter, other, rect);
+            }
+        }
+    }
+
+    pub fn flush(&mut self, painter: &Painter) {
+        if !self.tiles.is_empty() {
+            let bounds = self.tiles.iter().fold(Rect::NOTHING, |rect, tile| rect.union(tile.rect));
+            painter.add(egui_wgpu::Callback::new_paint_callback(bounds, std::mem::take(self)));
+        }
+    }
+}
+
+impl CallbackTrait for Batch {
     fn prepare(
         &self,
         device: &wgpu::Device,
@@ -370,12 +396,17 @@ impl CallbackTrait for Tile {
             };
             queue.write_buffer(&r.locals, 0, bytemuck::bytes_of(&locals));
         }
-        self.texture.gpu.get_or_init(|| r.upload(device, queue, &self.texture));
         self.slot.store(r.vertices.len() as u32, Ordering::Relaxed);
-        // egui's own quad for an image, unindexed.
-        let mut mesh = Mesh::default();
-        mesh.add_rect_with_uv(self.rect, self.uv, self.tint);
-        r.vertices.extend(mesh.indices.iter().map(|&i| mesh.vertices[i as usize]));
+        for tile in &self.tiles {
+            tile.texture.gpu.get_or_init(|| r.upload(device, queue, &tile.texture));
+            // Same two triangles as egui's add_rect_with_uv, without a mesh allocation.
+            let Tile { rect, uv, tint: color, .. } = *tile;
+            let a = Vertex { pos: rect.left_top(), uv: uv.left_top(), color };
+            let b = Vertex { pos: rect.right_top(), uv: uv.right_top(), color };
+            let c = Vertex { pos: rect.left_bottom(), uv: uv.left_bottom(), color };
+            let d = Vertex { pos: rect.right_bottom(), uv: uv.right_bottom(), color };
+            r.vertices.extend_from_slice(&[a, b, c, c, b, d]);
+        }
         Vec::new()
     }
 
@@ -404,17 +435,21 @@ impl CallbackTrait for Tile {
         pass: &mut wgpu::RenderPass<'static>,
         resources: &CallbackResources,
     ) {
-        let (Some(r), Some((_, group))) = (resources.get::<Resources>(), self.texture.gpu.get()) else { return };
+        let Some(r) = resources.get::<Resources>() else { return };
         // egui sets the viewport to the callback's rect rounded to whole pixels; its own meshes
         // are drawn in the whole screen's, which places them exactly.
         let [w, h] = info.screen_size_px;
         pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
         pass.set_pipeline(&r.pipeline);
         pass.set_bind_group(0, &r.locals_group, &[]);
-        pass.set_bind_group(1, group, &[]);
         pass.set_vertex_buffer(0, r.vertex_buffer.slice(..));
         let start = self.slot.load(Ordering::Relaxed);
-        pass.draw(start..start + 6, 0..1);
+        for (i, tile) in self.tiles.iter().enumerate() {
+            let Some((_, group)) = tile.texture.gpu.get() else { continue };
+            pass.set_bind_group(1, group, &[]);
+            let first = start + i as u32 * 6;
+            pass.draw(first..first + 6, 0..1);
+        }
     }
 }
 
@@ -443,6 +478,17 @@ mod tests {
     /// Draws `paint` into a `size` pixel `format` target through egui-wgpu, as eframe does,
     /// and reads the pixels back.
     fn draw(gpu: &Gpu, format: wgpu::TextureFormat, size: [u32; 2], ppp: f32, paint: impl FnMut(&Context)) -> Vec<u8> {
+        draw_frames(gpu, format, size, ppp, 1, paint)
+    }
+
+    fn draw_frames(
+        gpu: &Gpu,
+        format: wgpu::TextureFormat,
+        size: [u32; 2],
+        ppp: f32,
+        frames: usize,
+        mut paint: impl FnMut(&Context),
+    ) -> Vec<u8> {
         let Gpu { device, queue } = gpu;
         let mut renderer = egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default());
         renderer.callback_resources.insert(Resources::new(device, format, true));
@@ -452,12 +498,6 @@ mod tests {
             ..Default::default()
         };
         ctx.set_pixels_per_point(ppp);
-        let mut paint = paint;
-        let output = ctx.run(input, |ctx| paint(ctx));
-        let primitives = ctx.tessellate(output.shapes, ppp);
-        for (id, delta) in &output.textures_delta.set {
-            renderer.update_texture(device, queue, *id, delta);
-        }
         let screen = ScreenDescriptor { size_in_pixels: size, pixels_per_point: ppp };
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
@@ -470,25 +510,49 @@ mod tests {
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let mut buffers = renderer.update_buffers(device, queue, &mut encoder, &primitives, &screen);
-        {
-            let mut pass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                })
-                .forget_lifetime();
-            renderer.render(&mut pass, &primitives, &screen);
+        let mut timings = Vec::new();
+        for i in 0..frames {
+            let started = std::time::Instant::now();
+            let output = ctx.run(input.clone(), |ctx| paint(ctx));
+            let primitives = ctx.tessellate(output.shapes, ppp);
+            for (id, delta) in &output.textures_delta.set {
+                renderer.update_texture(device, queue, *id, delta);
+            }
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut buffers = renderer.update_buffers(device, queue, &mut encoder, &primitives, &screen);
+            {
+                let mut pass = encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    })
+                    .forget_lifetime();
+                renderer.render(&mut pass, &primitives, &screen);
+            }
+            buffers.push(encoder.finish());
+            let index = queue.submit(buffers);
+            let submitted = started.elapsed().as_secs_f64() * 1e6;
+            device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None }).unwrap();
+            if i >= 10 {
+                timings.push((submitted, started.elapsed().as_secs_f64() * 1e6));
+            }
         }
+        if !timings.is_empty() {
+            let mid = timings.len() / 2;
+            timings.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let submit = timings[mid].0;
+            timings.sort_by(|a, b| a.1.total_cmp(&b.1));
+            println!("median submit {submit:.1} us, completed {:.1} us", timings[mid].1);
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
         let row = (size[0] * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -504,12 +568,83 @@ mod tests {
             },
             target.size(),
         );
-        buffers.push(encoder.finish());
-        queue.submit(buffers);
+        queue.submit([encoder.finish()]);
         readback.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let data = readback.slice(..).get_mapped_range();
         data.chunks(row as usize).flat_map(|r| &r[..(size[0] * 4) as usize]).copied().collect()
+    }
+
+    #[test]
+    #[ignore = "timing comparison on a hardware GPU"]
+    fn grey_callback_benchmark() {
+        let gpu = gpu().expect("GPU adapter required");
+        GPU.store(true, Ordering::Relaxed);
+        for side in [4, 8] {
+            let textures: Vec<_> = (0..side * side)
+                .map(|i| Arc::new(GreyTexture::new([512, 512], vec![(i * 31) as u8; 512 * 512])))
+                .collect();
+            let mut reference = None;
+            for batched in [false, true, true, false] {
+                println!("{} grey tiles batched={batched}", textures.len());
+                let pixels = draw_frames(&gpu, wgpu::TextureFormat::Bgra8Unorm, [2048, 2048], 2., 111, |ctx| {
+                    let painter = ctx.layer_painter(egui::LayerId::background());
+                    let mut batch = Batch::default();
+                    let width = 1024. / side as f32;
+                    for (i, t) in textures.iter().enumerate() {
+                        let rect = Rect::from_min_size(
+                            pos2((i % side) as f32 * width, (i / side) as f32 * width),
+                            vec2(width, width),
+                        );
+                        batch.push(&painter, Image::Grey(t.clone()), rect);
+                        if !batched {
+                            batch.flush(&painter);
+                        }
+                    }
+                    batch.flush(&painter);
+                });
+                assert!(pixels.as_chunks::<4>().0.iter().any(|px| px != &pixels[..4]));
+                assert!(reference.get_or_insert_with(|| pixels.clone()) == &pixels);
+            }
+        }
+    }
+
+    #[test]
+    fn grey_batches_preserve_clipping_and_interleaved_colour() {
+        let Some(gpu) = gpu() else { return };
+        GPU.store(true, Ordering::Relaxed);
+        let render = |grouped| {
+            draw(&gpu, wgpu::TextureFormat::Bgra8Unorm, [256, 192], 2., |ctx| {
+                let painter = ctx
+                    .layer_painter(egui::LayerId::background())
+                    .with_clip_rect(Rect::from_min_max(pos2(4., 8.), pos2(117., 80.)));
+                let colour =
+                    ctx.load_texture("colour", ColorImage::filled([4, 4], Color32::GREEN), TextureOptions::LINEAR);
+                let grey = |value| Image::Grey(Arc::new(GreyTexture::new([8, 8], vec![value; 64])));
+                let images = [
+                    grey(25),
+                    grey(230),
+                    Image::Egui(colour.id()),
+                    grey(50),
+                    grey(190),
+                    Image::Solid(Color32::RED),
+                    grey(150),
+                ];
+                let mut batch = Batch::default();
+                for (i, image) in images.into_iter().enumerate() {
+                    let rect = Rect::from_min_size(pos2(i as f32 * 17.25 - 5., 0.), vec2(32., 96.));
+                    if grouped {
+                        batch.push(&painter, image, rect);
+                    } else {
+                        paint(&painter, image, rect);
+                    }
+                }
+                batch.flush(&painter);
+            })
+        };
+        let reference = render(false);
+        assert!(reference.as_chunks::<4>().0.iter().any(|p| p[1] == 255 && p[0] == 0));
+        assert!(render(true) == reference);
     }
 
     #[test]

@@ -277,6 +277,7 @@ pub struct Canvas<'a> {
     pub thumb_px: u32,
     /// Screen heights rendered ahead, above and below the visible area.
     pub prefetch: f32,
+    pub zoom_history: usize,
     pub page_border: Color32,
 }
 
@@ -309,6 +310,7 @@ impl Canvas<'_> {
             style,
             thumb_px,
             prefetch,
+            zoom_history,
             page_border,
         } = self;
         let ppp = ui.ctx().pixels_per_point();
@@ -329,15 +331,6 @@ impl Canvas<'_> {
             view.schedule_zoom(layout, view.zoom * zoom_delta, pointer - area.min, now + GESTURE_SETTLE);
         }
 
-        if view.zoom != view.render_zoom {
-            if now >= view.render_zoom_at {
-                view.prev_render_zoom.get_or_insert(view.render_zoom);
-                view.render_zoom = view.zoom;
-            } else {
-                ui.ctx().request_repaint_after(Duration::from_secs_f64(view.render_zoom_at - now));
-            }
-        }
-
         let content = layout.content_size(view.zoom, area.width());
         // Dragging selects text rather than scrolling.
         let mut scroll = ScrollArea::both()
@@ -349,14 +342,39 @@ impl Canvas<'_> {
             scroll = scroll.scroll_offset(offset);
         }
 
-        let scale = scale_key(view.render_zoom * ppp);
-        let prev_scale = view.prev_render_zoom.map(|z| scale_key(z * ppp)).filter(|s| *s != scale);
-
         let output = scroll.show_viewport(ui, |ui, viewport| {
             ui.set_min_size(content);
             let origin = ui.max_rect().min.to_vec2();
             let painter = ui.painter();
             let screen_viewport = viewport.translate(origin);
+            // Use the actual clamped scroll position and snapped page bounds for both
+            // the coverage check and painting. Eviction can leave a scale incomplete.
+            let zoom = view.zoom;
+            let page_bounds = |page, scale, render_zoom: f32| {
+                let [pw, ph] = page_pixels(layout.page_size(page), scale);
+                let min = snap_pos(layout.page_rect(page, zoom, content.x).min + origin, ppp);
+                Rect::from_min_size(min, vec2(pw as f32, ph as f32) * (zoom / (render_zoom * ppp)))
+            };
+            if view.zoom != view.render_zoom {
+                let target = scale_key(view.zoom * ppp);
+                let cached = || {
+                    view.recent_scales.iter().take(zoom_history).any(|&(s, until)| s == target && now < until)
+                        && layout.pages_in(viewport.top(), viewport.bottom(), view.zoom).all(|page| {
+                            let rect = page_bounds(page, target, view.zoom);
+                            !layout.estimated(page)
+                                && tiles(doc, page, layout.page_size(page), target, rect, screen_viewport)
+                                    .all(|(key, _)| cache.contains(&key))
+                        })
+                };
+                if now >= view.render_zoom_at || cached() {
+                    view.prev_render_zoom.get_or_insert(view.render_zoom);
+                    view.render_zoom = view.zoom;
+                } else {
+                    ui.ctx().request_repaint_after(Duration::from_secs_f64(view.render_zoom_at - now));
+                }
+            }
+            let scale = scale_key(view.render_zoom * ppp);
+            let prev_scale = view.prev_render_zoom.map(|z| scale_key(z * ppp)).filter(|s| *s != scale);
             let prefetch = view.prefetch_area(screen_viewport, viewport.top(), prefetch);
             // Under the links, which take clicks before it; drags are its alone. Clear of the
             // sidebar's resize handle, which reaches into the canvas and was laid out first.
@@ -390,10 +408,7 @@ impl Canvas<'_> {
                 let size = layout.page_size(page);
                 // Size the page from its rendered pixel dimensions so tiles map 1:1 onto
                 // physical pixels once the zoom settles (otherwise they get resampled).
-                let [pw, ph] = page_pixels(size, scale);
-                let points_per_pixel = view.zoom / (view.render_zoom * ppp);
-                let min = snap_pos(layout.page_rect(page, view.zoom, content.x).min + origin, ppp);
-                let rect = Rect::from_min_size(min, vec2(pw as f32, ph as f32) * points_per_pixel);
+                let rect = page_bounds(page, scale, view.render_zoom);
                 let visible = rect.intersects(screen_viewport);
                 if layout.estimated(page) {
                     let key = Key::Size { doc, page: page as u32 };
@@ -407,6 +422,7 @@ impl Canvas<'_> {
                 }
                 page_rects.push((page as u32, rect));
 
+                let mut batch = grey::Batch::default();
                 if visible {
                     visible_pages.push((page as u32, rect));
                     let shown = rect.intersect(screen_viewport).area();
@@ -442,7 +458,7 @@ impl Canvas<'_> {
                     if let Some(prev) = prev_scale {
                         for (key, tile_rect) in tiles(doc, page, size, prev, rect, screen_viewport) {
                             if let Some(image) = cache.peek(&key) {
-                                grey::paint(painter, image, tile_rect);
+                                batch.push(painter, image, tile_rect);
                             }
                         }
                     }
@@ -451,7 +467,7 @@ impl Canvas<'_> {
                 for (key, tile_rect) in tiles(doc, page, size, scale, rect, prefetch) {
                     let tile_visible = tile_rect.intersects(screen_viewport);
                     match cache.get(&key) {
-                        Some(image) if tile_visible => grey::paint(painter, image, tile_rect),
+                        Some(image) if tile_visible => batch.push(painter, image, tile_rect),
                         Some(_) => {}
                         None if failed.contains(&key) => {
                             if tile_visible {
@@ -465,6 +481,7 @@ impl Canvas<'_> {
                         None => wants.prefetch.push(key),
                     }
                 }
+                batch.flush(painter);
             }
 
             // Measure the next spread in either direction before it needs tiles.
@@ -544,9 +561,32 @@ impl Canvas<'_> {
         if all_visible_ready || scrolled || view.zoom != view.render_zoom {
             *snapshot = None;
         }
-        if all_visible_ready && view.prev_render_zoom.take().is_some() {
-            // The new scale fully covers the viewport; drop tiles rendered at other scales.
-            cache.retain(|k| !matches!(*k, Key::Tile { doc: d, scale: s, .. } if d == doc && s != scale));
+        let scale = scale_key(view.render_zoom * ppp);
+        // Expire levels independently, including when switching to a smaller preset.
+        // This history never pins tiles against the shared texture budget.
+        let history = &mut view.recent_scales;
+        let old_len = history.len();
+        history.retain(|&(_, until)| now < until);
+        let changed = all_visible_ready && view.prev_render_zoom.is_some();
+        if changed {
+            let previous = scale_key(view.prev_render_zoom.take().unwrap() * ppp);
+            history.retain(|&(s, _)| s != scale && s != previous);
+            if zoom_history > 0 && previous != scale {
+                history.insert(0, (previous, now + 3.0));
+            }
+        }
+        history.truncate(zoom_history);
+        if changed || history.len() != old_len {
+            let fallback = view.prev_render_zoom.map(|z| scale_key(z * ppp));
+            cache.retain(|k| match *k {
+                Key::Tile { doc: d, scale: s, .. } if d == doc => {
+                    s == scale || Some(s) == fallback || history.iter().any(|&(kept, _)| kept == s)
+                }
+                _ => true,
+            });
+        }
+        if let Some(&(_, until)) = history.last() {
+            ui.ctx().request_repaint_after(Duration::from_secs_f64(until - now));
         }
         text.tidy(view.current_page as u32, &visible_pages);
         CanvasOutput { ready: all_visible_ready && view.zoom == view.render_zoom, clicked_link, command, visible_pages }

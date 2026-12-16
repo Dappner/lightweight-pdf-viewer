@@ -198,6 +198,8 @@ pub struct Tuning {
     /// GPU budget for rendered tiles and thumbnails, shared by every tab. Tiles on screen are
     /// never evicted, so a budget below what the window shows only stops older tiles being kept.
     pub texture_budget: usize,
+    /// Old zoom levels eligible for reuse within the texture budget.
+    pub zoom_history: usize,
     /// Distinct pages a render thread draws before reopening the document. CoreGraphics
     /// keeps every page it has drawn parsed (~0.3 MB each for a textbook) until the document
     /// is closed; reopening takes a millisecond or two.
@@ -218,6 +220,7 @@ impl Memory {
     pub fn tuning(self) -> Tuning {
         match self {
             Memory::Low => Tuning {
+                zoom_history: 0,
                 texture_budget: if cfg!(target_os = "linux") { 8 * MB } else { 16 * MB },
                 pages_per_open: 16,
                 render_threads: 1,
@@ -225,6 +228,7 @@ impl Memory {
                 space_efficient_malloc: true,
             },
             Memory::Balanced => Tuning {
+                zoom_history: 1,
                 texture_budget: if cfg!(target_os = "linux") { 24 * MB } else { 48 * MB },
                 pages_per_open: 32,
                 render_threads: 1,
@@ -232,6 +236,7 @@ impl Memory {
                 space_efficient_malloc: true,
             },
             Memory::Fast => Tuning {
+                zoom_history: 2,
                 texture_budget: 128 * MB,
                 pages_per_open: 256,
                 render_threads: 3,

@@ -77,13 +77,22 @@ When a file changes on disk, its tab shows the new version within a second or tw
 
 The app reopens the windows and tabs you had open last time, including whether each window's sidebar was open or collapsed. Settings live in `~/Library/Application Support/Lightweight PDF/config.json`; set `"restore_tabs": false` there to start empty instead.
 
-`"memory"` trades memory for speed. It takes effect the next time the app starts:
+Choose **Memory** in Settings or set `"memory"` to `"low"`, `"balanced"` or
+`"fast"` in the config file. Cache changes in Settings apply immediately. Restart to
+change the number of render workers and the allocator settings.
 
-| Setting | Keeps | Good for |
-| --- | --- | --- |
-| `"low"` | Only what's on screen. Flipping back to a tab shows its snapshot for a moment while it redraws. | Macs short on memory |
-| `"balanced"` (default) | A few screens of pages, and the last tab for a few seconds after you leave it. | Most people |
-| `"fast"` | More rendered pages, more of each document parsed, and pages drawn three at a time. Uses several times the memory. | Plenty of free memory |
+| Preset | Page image budget per Mac window | Previous zoom levels | Other behaviour |
+| --- | ---: | ---: | --- |
+| Low | 16 MiB | 0 | Releases old tiles as soon as the new zoom is sharp. |
+| Balanced (default) | 48 MiB | 1 | Keeps nearby pages and briefly retains the last tab. |
+| Fast | 128 MiB | 2 | Keeps more parsed pages and can draw three pages at once. |
+
+**Page images** shows cached tiles and thumbnails as a percentage of the shared
+budget across document windows. A small PDF can describe a whole page of text
+with very few bytes. Drawing it at Retina resolution can take several MiB.
+Visible tiles can exceed 100% to keep text readable. Old zoom levels stay
+eligible for reuse for up to three seconds within the budget. Memory pressure
+disables that reuse. See the [Mac measurements](docs/performance.md#zoom-presets-and-tile-batching).
 
 On Linux, Low and Balanced request smaller Vulkan allocations and budget 8 MiB and 24 MiB per window for cached page images. Visible pages stay readable even when they exceed that budget. See the [Linux memory measurements](docs/performance.md#linux-pdf-viewing-memory).
 
