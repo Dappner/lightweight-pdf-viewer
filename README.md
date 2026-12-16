@@ -13,15 +13,29 @@ Most PDF apps are heavy. This one does one thing: shows PDFs, quickly and cheapl
 - **Tabs.** Keep a stack of PDFs open in one window.
 - **Idle tabs cost almost nothing.** When you switch away from a tab, it keeps a small compressed snapshot of what was on screen and closes the document. Switching back shows the snapshot straight away while the pages redraw.
 - **Visible windows stay readable.** Every window keeps its current rendered pages, including when another app has focus.
-- **Light on memory.** Rendered pages share one fixed GPU budget across all tabs, and only the pages near the screen are rendered. Pages you have scrolled past are let go instead of piling up, so memory stays flat however long you read.
+- **Light on memory.** Tabs share a cache for rendered page images. Each open window with a document adds to the budget. The viewer keeps visible pages sharp and releases older images as you scroll.
 - **Light on CPU.** Nothing redraws unless something changes. On macOS, pages are drawn with the same built-in PDF engine that Preview uses. On Linux, Poppler renders the visible page regions.
 - **Made for long documents.** Follow a link, an outline entry or a search match, then press ⌘[ to go back to where you were. ⌥⌘G goes to a page by number.
 - **Follows the file.** A PDF rebuilt by LaTeX or Typst, or exported again, is shown as it now is, on the page you were on.
 - **Desktop integration.** Drag and drop PDFs on either platform. On macOS you can also use the native menu bar and Finder’s “Open With”.
 
+[How the viewer works](docs/how-it-works.md) follows a page from the PDF file to the screen and explains why a grey page can use a quarter of the texture memory of a colour page.
+
 ## Install
 
 ### macOS
+
+Install with [Homebrew](https://brew.sh) on Apple silicon or Intel:
+
+```sh
+brew install --cask dappner/tap/lightweight-pdf-viewer
+```
+
+Or [download the macOS release](https://github.com/Dappner/lightweight-pdf-viewer/releases/latest), unzip it and drag **Lightweight PDF** into Applications. Both downloads are signed with Developer ID and notarized by Apple.
+
+To make it your default PDF app, select a PDF in Finder, open **Get Info**, choose Lightweight PDF under **Open with**, then click **Change All**.
+
+#### Build from source
 
 You need [Rust](https://rustup.rs) and the Xcode Command Line Tools (`xcode-select --install`).
 
@@ -31,7 +45,7 @@ cd lightweight-pdf-viewer
 ./scripts/bundle.sh --install
 ```
 
-This builds `Lightweight PDF.app` and puts it in `~/Applications`. PDFs then show it under **Open With** in Finder. To make it your default PDF app, choose a PDF, open **Get Info**, pick Lightweight PDF under **Open with**, and click **Change All**.
+This builds `Lightweight PDF.app` and puts it in `~/Applications`.
 
 Or run it straight from source:
 
