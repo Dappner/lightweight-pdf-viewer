@@ -74,6 +74,8 @@ pub struct View {
     pub render_zoom: f32,
     /// Previous render zoom, whose tiles are drawn while the new ones are rendering.
     pub prev_render_zoom: Option<f32>,
+    /// Previous physical scale and when its unpinned tiles stop being useful.
+    pub(crate) recent_scale: Option<(u32, f64)>,
     pub render_zoom_at: f64,
     pub offset: Vec2,
     pub pending_offset: Option<Vec2>,
@@ -134,6 +136,7 @@ impl Default for View {
             zoom: 0.0,
             render_zoom: 0.0,
             prev_render_zoom: None,
+            recent_scale: None,
             render_zoom_at: 0.0,
             offset: Vec2::ZERO,
             pending_offset: None,

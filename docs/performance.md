@@ -347,3 +347,47 @@ Peak combined proportional set size (PSS) for the viewer and its active
 Poppler children was 224.5–226.5 MiB before and 212.4–217.8 MiB after (two
 runs per build). The sampler read Linux process accounting about every 20 ms
 and identified Poppler children by executable name. Shorter peaks can be missed.
+
+## Returning to a recent zoom
+
+Balanced and Fast leave the previous zoom's tiles in the normal eviction queue
+for up to three seconds on the active canvas. They use the existing texture
+budget. Low and macOS memory pressure disable this reuse. A return can bypass
+the 50 ms command or 150 ms gesture delay only if every visible page has known
+geometry and its target tiles are still cached. A miss takes the usual route
+through CoreGraphics on macOS. No extra PDF engine or GPU pipeline is required.
+
+```sh
+BENCH_PPP=2 BENCH_REVISIT=1 cargo bench --workspace --locked --bench session -- /path/to/fixture.pdf
+```
+
+The benchmark scrolls through the document, zooms in three times, pauses
+200 ms for prefetch, then alternates zoom out and in 12 times. It waits for
+sharp tiles and another 80 ms between commands. On an M1 Pro, Balanced,
+1000 × 1000 pt at 2×, these are the means of two runs per build. The baseline
+used ebbe460 with the same benchmark added. Each pair is baseline → reuse.
+
+| Synthetic PDF | Median to sharp (ms) | Process CPU for 24 commands (s) | Render outputs | Max textures sampled at sharp (MiB) | Textures after 5.5 s (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mixed text and fills | 62.45 → 0.55 | 0.690 → 0.105 | 1,020 → 9 | 12.5 → 26.9 | 10.7 → 10.45 |
+| Colour fill | 59.30 → 0.55 | 0.520 → 0.100 | 1,020 → 9 | 13.7 → 30.4 | 11.95 → 12.05 |
+| Image-only | 109.50 → 0.50 | 3.010 → 0.130 | 1,067 → 14 | 5.5 → 14.5 | 7.5 → 7.5 |
+
+The first two PDFs have 100 letter pages. Mixed repeats the four-page pattern
+described under compact tiles. Colour uses 46 lines and a blue rectangle on
+every page. Image-only uses eight JPEG pages rasterized from a 46-line text
+fixture at 144 dpi. The headless test measures app readiness before display.
+Its CPU time includes polling while waiting. Texture sizes are cache accounting,
+not process footprint. The workload favours reuse. First-time zooms and
+ordinary scrolling showed no consistent benefit. On the mixed PDF, median
+scroll time was 1.60 → 1.65 ms and new keyboard zooms took 57.05 → 57.40 ms.
+
+The separate native Metal two-window benchmark resizes both windows and
+zooms four steps in and out. Both builds passed the stall check twice.
+Peak sampled physical footprint was 68.8 and 69.3 MiB before, 71.7 and
+70.3 MiB after. Zoom UI interval p95 was 9.4–9.5 ms before and 9.6–9.8 ms
+after. The longest zoom interval was 23.2 ms before and 31.1 ms after.
+Whole-process CPU seconds moved in opposite directions in the two pairs
+(7.33 → 8.87, then 9.63 → 9.14 in reverse launch order). The first baseline
+overlapped workspace checks. There is no clear general CPU win in this
+workload. The benefit measured above is specific to returning to cached scales.

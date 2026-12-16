@@ -8,6 +8,7 @@
 //! default 1000x1000), BENCH_BREAKDOWN=1 prints `footprint`'s per-category breakdown after
 //! each phase, BENCH_FULL=1 runs the long version (see [`Rounds`]).
 //!
+//! BENCH_REVISIT=1 alternates two zoom levels after keyboard zoom, then stops.
 //! With two or more files, a final phase moves one tab into a second window. It scrolls the
 //! first window while the second draws nothing, as an unfocused window does (the texture cache
 //! should stay within its budget), then scrolls the second while the first keeps drawing and
@@ -481,6 +482,31 @@ fn main() {
         footprint_mb()
     );
     h.end_phase();
+
+    if std::env::var_os("BENCH_REVISIT").is_some() {
+        println!("\nreturning to two adjacent zoom levels (24 commands)");
+        h.idle(Duration::from_millis(200));
+        h.begin_phase();
+        let mut times = Vec::new();
+        let mut peak = 0;
+        for key in [Key::Minus, Key::Equals].into_iter().cycle().take(24) {
+            let start = Instant::now();
+            h.press(key, Modifiers::COMMAND);
+            h.frame();
+            h.wait(|s| s.ready).expect("zoom did not settle");
+            times.push(start.elapsed());
+            peak = peak.max(h.stats().texture_bytes);
+            h.idle(Duration::from_millis(80));
+        }
+        println!("  revisit to sharp {} ms   peak sampled textures {:.1} MB", summary(times), mb(peak));
+        h.end_phase();
+        h.idle(Duration::from_millis(5500));
+        println!("  idle textures {:.1} MB", mb(h.stats().texture_bytes));
+        let _ = std::fs::remove_dir_all(&search_cache);
+        assert_eq!(h.timeouts, 0);
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        return;
+    }
 
     if files.len() > 1 {
         search(&mut h, &files);

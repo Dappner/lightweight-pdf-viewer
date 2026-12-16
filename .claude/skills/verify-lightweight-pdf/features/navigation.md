@@ -17,3 +17,13 @@ Use the helper's `X11.key` to send `("Control_L", "b")` and capture the thumbnai
 ## Gotchas
 
 Use a multipage fixture with unique page labels and enough room to distinguish zoom and layout changes. A single-page fixture cannot verify page jumps or two-page layout.
+
+## Returning to a recent zoom
+
+With Balanced selected, open a vector PDF and alternate Ctrl+= and Ctrl+-
+(Cmd on macOS). Let each scale become sharp before reversing. Check that
+the same lines stay under the viewport centre and no tiles are missing.
+Pause four seconds and repeat. Repeat with Low, where the previous scale
+should be discarded immediately. The navigation tests check readiness
+before and after the cache expires. For timed runs use the zoom revisit
+workload in [the performance notes](../../../../docs/performance.md#returning-to-a-recent-zoom).

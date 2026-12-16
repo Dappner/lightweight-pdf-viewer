@@ -364,3 +364,39 @@ fn a_file_changed_on_disk_reloads_where_it_was() {
     let _ = std::fs::remove_file(other);
     assert_eq!(page, 1);
 }
+
+#[test]
+fn a_recent_zoom_can_be_sharp_immediately_but_expires() {
+    let path = blank_pdf("zoom-revisit", 4);
+    let mut h = Harness::new();
+    h.app.open(&h.ctx, path.clone());
+    h.wait(|s| s.page_count == 4 && s.ready);
+    h.press_with(Key::Equals, Modifiers::COMMAND);
+    assert!(!h.app.stats().ready, "a new scale should still coalesce repeated commands");
+    h.wait(|s| s.ready);
+    h.press_with(Key::Minus, Modifiers::COMMAND);
+    assert!(h.app.stats().ready, "previous scale should already be sharp");
+    h.press_with(Key::Equals, Modifiers::COMMAND);
+    assert!(h.app.stats().ready, "both scales should be reusable");
+    h.time += 4.;
+    h.frame(vec![]);
+    h.press_with(Key::Minus, Modifiers::COMMAND);
+    assert!(!h.app.stats().ready, "old tiles should expire after a pause");
+    h.wait(|s| s.ready);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn low_memory_skips_zoom_reuse() {
+    let path = blank_pdf("low-zoom-revisit", 4);
+    let mut h = Harness::new();
+    h.app.run(&h.ctx, 0, Command::SetMemory(lightweight_pdf_viewer::memory::Memory::Low));
+    h.app.open(&h.ctx, path.clone());
+    h.wait(|s| s.page_count == 4 && s.ready);
+    h.press_with(Key::Equals, Modifiers::COMMAND);
+    h.wait(|s| s.ready);
+    h.press_with(Key::Minus, Modifiers::COMMAND);
+    assert!(!h.app.stats().ready);
+    h.wait(|s| s.ready);
+    std::fs::remove_file(path).unwrap();
+}

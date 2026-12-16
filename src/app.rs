@@ -1285,6 +1285,30 @@ mod tests {
     }
 
     #[test]
+    fn an_evicted_zoom_waits_for_settle_before_scheduling_new_tiles() {
+        let (ctx, mut state, _) = app();
+        let tab = &mut state.windows[0].tabs[0];
+        tab.doc = DocState::Ready(DocLayout::new(vec![Vec2::splat(1000.0)], Default::default()));
+        tab.view.zoom = 1.;
+        tab.view.render_zoom = 1.25;
+        tab.view.recent_scale = Some((crate::renderer::scale_key(1.), 4.));
+        tab.view.render_zoom_at = 1.05;
+        let mut frame = |now| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800., 600.))),
+                time: Some(now),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                state.windows[0].ui(ctx, &mut state.shared, &mut Wants::default());
+            });
+            state.windows[0].tabs[0].view.render_zoom
+        };
+        assert_eq!(frame(1.), 1.25);
+        assert_eq!(frame(1.1), 1.);
+    }
+
+    #[test]
     fn failed_tiles_do_not_discard_the_snapshot() {
         let (ctx, mut state, _) = app();
         let tab = &mut state.windows[0].tabs[0];
