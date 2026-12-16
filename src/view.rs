@@ -277,7 +277,7 @@ pub struct Canvas<'a> {
     pub thumb_px: u32,
     /// Screen heights rendered ahead, above and below the visible area.
     pub prefetch: f32,
-    pub reuse_zoom: bool,
+    pub zoom_history: usize,
     pub page_border: Color32,
 }
 
@@ -310,7 +310,7 @@ impl Canvas<'_> {
             style,
             thumb_px,
             prefetch,
-            reuse_zoom,
+            zoom_history,
             page_border,
         } = self;
         let ppp = ui.ctx().pixels_per_point();
@@ -358,8 +358,7 @@ impl Canvas<'_> {
             if view.zoom != view.render_zoom {
                 let target = scale_key(view.zoom * ppp);
                 let cached = || {
-                    reuse_zoom
-                        && view.recent_scale.is_some_and(|(s, until)| s == target && now < until)
+                    view.recent_scales.iter().take(zoom_history).any(|&(s, until)| s == target && now < until)
                         && layout.pages_in(viewport.top(), viewport.bottom(), view.zoom).all(|page| {
                             let rect = page_bounds(page, target, view.zoom);
                             !layout.estimated(page)
@@ -423,6 +422,7 @@ impl Canvas<'_> {
                 }
                 page_rects.push((page as u32, rect));
 
+                let mut batch = grey::Batch::default();
                 if visible {
                     visible_pages.push((page as u32, rect));
                     let shown = rect.intersect(screen_viewport).area();
@@ -458,7 +458,7 @@ impl Canvas<'_> {
                     if let Some(prev) = prev_scale {
                         for (key, tile_rect) in tiles(doc, page, size, prev, rect, screen_viewport) {
                             if let Some(image) = cache.peek(&key) {
-                                grey::paint(painter, image, tile_rect);
+                                batch.push(painter, image, tile_rect);
                             }
                         }
                     }
@@ -467,7 +467,7 @@ impl Canvas<'_> {
                 for (key, tile_rect) in tiles(doc, page, size, scale, rect, prefetch) {
                     let tile_visible = tile_rect.intersects(screen_viewport);
                     match cache.get(&key) {
-                        Some(image) if tile_visible => grey::paint(painter, image, tile_rect),
+                        Some(image) if tile_visible => batch.push(painter, image, tile_rect),
                         Some(_) => {}
                         None if failed.contains(&key) => {
                             if tile_visible {
@@ -481,6 +481,7 @@ impl Canvas<'_> {
                         None => wants.prefetch.push(key),
                     }
                 }
+                batch.flush(painter);
             }
 
             // Measure the next spread in either direction before it needs tiles.
@@ -561,23 +562,30 @@ impl Canvas<'_> {
             *snapshot = None;
         }
         let scale = scale_key(view.render_zoom * ppp);
+        // Expire levels independently, including when switching to a smaller preset.
+        // This history never pins tiles against the shared texture budget.
+        let history = &mut view.recent_scales;
+        let old_len = history.len();
+        history.retain(|&(_, until)| now < until);
         let changed = all_visible_ready && view.prev_render_zoom.is_some();
-        let expired = view.recent_scale.is_some_and(|(_, until)| now >= until || !reuse_zoom);
-        if changed || expired {
-            // Leave at most one old scale eligible for ordinary LRU eviction. Keep the
-            // fallback while an incomplete new scale is still being painted.
-            if changed {
-                let previous = view.prev_render_zoom.take().map(|z| scale_key(z * ppp));
-                view.recent_scale = previous.filter(|s| reuse_zoom && *s != scale).map(|s| (s, now + 3.0));
-            } else {
-                view.recent_scale = None;
+        if changed {
+            let previous = scale_key(view.prev_render_zoom.take().unwrap() * ppp);
+            history.retain(|&(s, _)| s != scale && s != previous);
+            if zoom_history > 0 && previous != scale {
+                history.insert(0, (previous, now + 3.0));
             }
-            let keep = view.recent_scale.map(|(s, _)| s).or_else(|| view.prev_render_zoom.map(|z| scale_key(z * ppp)));
-            cache.retain(
-                |k| !matches!(*k, Key::Tile { doc: d, scale: s, .. } if d == doc && s != scale && Some(s) != keep),
-            );
         }
-        if let Some((_, until)) = view.recent_scale {
+        history.truncate(zoom_history);
+        if changed || history.len() != old_len {
+            let fallback = view.prev_render_zoom.map(|z| scale_key(z * ppp));
+            cache.retain(|k| match *k {
+                Key::Tile { doc: d, scale: s, .. } if d == doc => {
+                    s == scale || Some(s) == fallback || history.iter().any(|&(kept, _)| kept == s)
+                }
+                _ => true,
+            });
+        }
+        if let Some(&(_, until)) = history.last() {
             ui.ctx().request_repaint_after(Duration::from_secs_f64(until - now));
         }
         text.tidy(view.current_page as u32, &visible_pages);

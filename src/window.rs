@@ -1186,7 +1186,11 @@ impl Window {
                             style: shared.config.annotate,
                             thumb_px: shared.thumb_px,
                             prefetch: shared.prefetch,
-                            reuse_zoom: shared.config.memory != crate::memory::Memory::Low && shared.prefetch > 0.,
+                            zoom_history: if shared.prefetch > 0. {
+                                shared.config.memory.tuning().zoom_history
+                            } else {
+                                0
+                            },
                             page_border: palette.page_border,
                         }
                         .show(ui, wants);

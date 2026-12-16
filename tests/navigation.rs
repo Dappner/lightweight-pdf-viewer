@@ -400,3 +400,29 @@ fn low_memory_skips_zoom_reuse() {
     h.wait(|s| s.ready);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn fast_reuses_a_third_level_until_the_preset_shrinks() {
+    use lightweight_pdf_viewer::memory::Memory;
+    let path = blank_pdf("three-zoom-levels", 4);
+    let mut h = Harness::new();
+    h.app.run(&h.ctx, 0, Command::SetMemory(Memory::Fast));
+    h.app.open(&h.ctx, path.clone());
+    h.wait(|s| s.page_count == 4 && s.ready);
+    for _ in 0..2 {
+        h.press_with(Key::Equals, Modifiers::COMMAND);
+        h.wait(|s| s.ready);
+    }
+    for key in [Key::Minus, Key::Minus, Key::Equals, Key::Equals] {
+        h.press_with(key, Modifiers::COMMAND);
+        assert!(h.app.stats().ready, "Fast should reuse all three loaded levels");
+    }
+    h.app.run(&h.ctx, 0, Command::SetMemory(Memory::Balanced));
+    h.frame(vec![]);
+    h.press_with(Key::Minus, Modifiers::COMMAND);
+    assert!(h.app.stats().ready);
+    h.press_with(Key::Minus, Modifiers::COMMAND);
+    assert!(!h.app.stats().ready, "Balanced should have dropped the oldest scale");
+    h.wait(|s| s.ready);
+    std::fs::remove_file(path).unwrap();
+}

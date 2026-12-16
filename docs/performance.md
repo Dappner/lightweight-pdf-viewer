@@ -2,7 +2,7 @@
 
 What has been tried to make rendering cheaper on Apple Silicon, what it measured, and what was kept. Read this before changing how tiles are drawn or stored: the rejected experiments are as useful as the kept ones.
 
-All numbers are from an M1 Pro (8 performance + 2 efficiency cores) on AC power, September 2026, rendering at Retina scale.
+Unless noted, numbers are from an M1 Pro (8 performance + 2 efficiency cores) on AC power, September 2026, rendering at Retina scale.
 
 ## Measuring
 
@@ -350,7 +350,7 @@ and identified Poppler children by executable name. Shorter peaks can be missed.
 
 ## Returning to a recent zoom
 
-Balanced and Fast leave the previous zoom's tiles in the normal eviction queue
+In the initial experiment, Balanced and Fast left the previous zoom’s tiles in the normal eviction queue
 for up to three seconds on the active canvas. They use the existing texture
 budget. Low and macOS memory pressure disable this reuse. A return can bypass
 the 50 ms command or 150 ms gesture delay only if every visible page has known
@@ -391,3 +391,53 @@ Whole-process CPU seconds moved in opposite directions in the two pairs
 (7.33 → 8.87, then 9.63 → 9.14 in reverse launch order). The first baseline
 overlapped workspace checks. There is no clear general CPU win in this
 workload. The benefit measured above is specific to returning to cached scales.
+
+## Zoom presets and tile batching
+
+December 2026, M1 Pro. The zoom-only workload uses the first page of the
+100-page mixed fixture described above at 1000 × 1000 points and 2×. After
+three zoom-in commands it alternates between two levels, lets the old levels
+expire, then repeats two steps down and two up. Each phase uses 24 commands.
+Run with each of `low`, `balanced` and `fast`.
+
+```sh
+BENCH_MEMORY=fast BENCH_ZOOM_ONLY=1 BENCH_PPP=2 cargo bench --workspace --locked --bench session -- mixed.pdf
+cargo test --workspace --locked --release --lib grey_callback_benchmark -- --ignored --nocapture
+```
+
+Two runs per preset. Times are the range of run medians to sharp in the
+headless harness. Cache figures are the largest amount sampled when a zoom
+became sharp in the three-level workload. Prefetch can still add tiles later.
+The budget includes page images and thumbnails across the open windows.
+It excludes file bytes, parsed data, window buffers and other process memory.
+
+| Preset | Two levels (ms) | Three levels (ms) | Cache at sharp | Share of budget | After 5.5 s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Low | 55.1–62.2 | 54.4–61.7 | 6.5 MiB | 41% of 16 MiB | 7.5 MiB |
+| Balanced | 0.5–0.6 | 57.0–60.5 | 15.5 MiB | 32% of 48 MiB | 7.5 MiB |
+| Fast | 0.1–0.4 | 0.1 | 26.6 MiB | 21% of 128 MiB | 10.5 MiB |
+
+The same workload with Fast retaining one previous level took 53.0–53.1 ms
+at three levels and used 19.5–19.6 MiB at sharp. Keeping two reduced image
+outputs from 526 to 106. The first two misses after the pause still took
+about 54–63 ms. Some runs overlapped compilation or tests. These measurements
+show cache reuse, not display latency or a general speedup on new pages.
+
+Consecutive grey tiles now share a paint callback. They retain their individual
+textures and draw calls. A colour or solid tile flushes the batch to preserve
+paint order. This changes no cache budget and is enabled for every preset.
+
+The offscreen Metal benchmark uses a 2048 × 2048 target and 512 × 512 grey
+tiles. It compares one callback per tile to one per group in ABBA order,
+with 10 warmup frames and 101 timed frames per case. Across three runs,
+the median of six medians for 16 tiles went from 94 to 75 µs through submission
+and 1.614 to 1.595 ms through GPU completion. At 64 tiles the corresponding
+times were 199 to 108 µs and 1.725 to 1.633 ms. Both paths use the same quad
+construction. Readbacks matched exactly. The test excludes PDF rasterization
+and window presentation.
+
+A native Metal two-window smoke run with the combined changes on Balanced
+passed the stall check. Both windows had a 9.7 ms p95 UI interval during
+zoom, compared with 9.6 ms in the prior repeat. Sampled peak physical
+footprint was 73.3 MiB versus 70.3 MiB. One run cannot isolate that
+difference or establish an end-to-end gain.

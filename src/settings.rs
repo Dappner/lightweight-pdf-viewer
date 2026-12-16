@@ -84,9 +84,9 @@ impl Settings {
             });
         });
         ui.label(weak(match config.memory {
-            Memory::Low => "Keeps only what is on screen; pages you return to are redrawn.",
-            Memory::Balanced => "Keeps nearby pages ready; inactive tabs release their pages.",
-            Memory::Fast => "Keeps more pages drawn and ready, at several times the memory.",
+            Memory::Low => "Drops old zoom levels as soon as the new view is sharp.",
+            Memory::Balanced => "Keeps nearby pages and one recent zoom level ready.",
+            Memory::Fast => "Keeps more pages and two recent zoom levels ready.",
         }));
         if config.memory != status.launched {
             ui.label(weak("Some of this takes effect when the app next opens."));
@@ -157,11 +157,19 @@ impl Settings {
         let rest = usage.footprint.saturating_sub(windows + pages + graphics + usage.heap);
         row(ui, "Memory in use", mb(usage.footprint), true);
         row(ui, "Window buffers", mb(windows), false);
-        row(ui, "Page images", format!("{} of {}", mb(pages), mb(status.texture_budget as u64)), false);
+        row(ui, "Page images", page_usage(pages, status.texture_budget as u64), false);
         row(ui, "Other graphics (fonts, buffers)", mb(graphics), false);
         row(ui, "Heap (parsed pages, text, …)", mb(usage.heap), false);
         row(ui, "System and other", mb(rest), false);
     }
+}
+
+fn page_usage(bytes: u64, budget: u64) -> String {
+    if budget == 0 {
+        return mb(bytes);
+    }
+    // Visible tiles may legitimately exceed the cache target.
+    format!("{} of {} ({:.0}%)", mb(bytes), mb(budget), 100. * bytes as f64 / budget as f64)
 }
 
 fn mb(bytes: u64) -> String {
@@ -178,4 +186,16 @@ fn size(mb: u64) -> String {
 
 fn days(d: u64) -> String {
     format!("{d} days")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_usage_reports_the_real_share_of_the_budget() {
+        assert_eq!(page_usage(12 * MB, 48 * MB), "12 MB of 48 MB (25%)");
+        assert_eq!(page_usage(20 * MB, 16 * MB), "20 MB of 16 MB (125%)");
+        assert_eq!(page_usage(0, 0), "0 MB");
+    }
 }

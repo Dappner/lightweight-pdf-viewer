@@ -27,3 +27,10 @@ Pause four seconds and repeat. Repeat with Low, where the previous scale
 should be discarded immediately. The navigation tests check readiness
 before and after the cache expires. For timed runs use the zoom revisit
 workload in [the performance notes](../../../../docs/performance.md#returning-to-a-recent-zoom).
+
+In Fast, warm three adjacent levels and reverse twice before three seconds
+elapse. Both returns should be sharp. Switch to Balanced and confirm only
+one previous level remains reusable. In Settings check that Page images
+shows usage against the shared budget, including the percentage. On a Mac
+with one open document window the targets are 16, 48 and 128 MiB. Compare
+clipped greyscale tiles and overlapping colour with the grey batch pixel test.

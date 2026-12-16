@@ -8,6 +8,7 @@
 //! default 1000x1000), BENCH_BREAKDOWN=1 prints `footprint`'s per-category breakdown after
 //! each phase, BENCH_FULL=1 runs the long version (see [`Rounds`]).
 //!
+//! BENCH_ZOOM_ONLY=1 tests two then three levels from the first page of a single PDF.
 //! BENCH_REVISIT=1 alternates two zoom levels after keyboard zoom, then stops.
 //! With two or more files, a final phase moves one tab into a second window. It scrolls the
 //! first window while the second draws nothing, as an unfocused window does (the texture cache
@@ -385,6 +386,22 @@ fn main() {
     h.end_phase();
     breakdown("after opening");
 
+    if std::env::var_os("BENCH_ZOOM_ONLY").is_some() {
+        assert_eq!(files.len(), 1, "use a single file for BENCH_ZOOM_ONLY");
+        assert!(h.stats().ready);
+        for _ in 0..3 {
+            h.press(Key::Equals, Modifiers::COMMAND);
+            h.frame();
+            h.wait(|s| s.ready).expect("initial zoom failed");
+        }
+        for levels in [2, 3] {
+            revisit(&mut h, levels, preset);
+        }
+        let _ = std::fs::remove_dir_all(&search_cache);
+        assert_eq!(h.timeouts, 0);
+        return;
+    }
+
     if files.len() > 1 {
         println!("\ntab switching (ms: p50 / p95 / max; \"covered\" = something drawn on the first frame)");
         h.begin_phase();
@@ -484,24 +501,7 @@ fn main() {
     h.end_phase();
 
     if std::env::var_os("BENCH_REVISIT").is_some() {
-        println!("\nreturning to two adjacent zoom levels (24 commands)");
-        h.idle(Duration::from_millis(200));
-        h.begin_phase();
-        let mut times = Vec::new();
-        let mut peak = 0;
-        for key in [Key::Minus, Key::Equals].into_iter().cycle().take(24) {
-            let start = Instant::now();
-            h.press(key, Modifiers::COMMAND);
-            h.frame();
-            h.wait(|s| s.ready).expect("zoom did not settle");
-            times.push(start.elapsed());
-            peak = peak.max(h.stats().texture_bytes);
-            h.idle(Duration::from_millis(80));
-        }
-        println!("  revisit to sharp {} ms   peak sampled textures {:.1} MB", summary(times), mb(peak));
-        h.end_phase();
-        h.idle(Duration::from_millis(5500));
-        println!("  idle textures {:.1} MB", mb(h.stats().texture_bytes));
+        revisit(&mut h, 2, preset);
         let _ = std::fs::remove_dir_all(&search_cache);
         assert_eq!(h.timeouts, 0);
         assert!(h.failures.is_empty(), "{:?}", h.failures);
@@ -529,6 +529,34 @@ fn main() {
     if h.timeouts > 0 || !h.failures.is_empty() {
         std::process::exit(1);
     }
+}
+
+fn revisit(h: &mut Harness, levels: usize, preset: Memory) {
+    println!("\nreturning to {levels} adjacent zoom levels (24 commands)");
+    h.idle(Duration::from_millis(200));
+    h.begin_phase();
+    let mut times = Vec::new();
+    let mut peak = 0;
+    let step = levels - 1;
+    for i in 0..24 {
+        let key = if (i / step).is_multiple_of(2) { Key::Minus } else { Key::Equals };
+        let start = Instant::now();
+        h.press(key, Modifiers::COMMAND);
+        h.frame();
+        h.wait(|s| s.ready).expect("zoom did not settle");
+        times.push(start.elapsed());
+        peak = peak.max(h.stats().texture_bytes);
+        h.idle(Duration::from_millis(80));
+    }
+    println!("  revisit to sharp {} ms   peak sampled textures {:.1} MB", summary(times), mb(peak));
+    println!(
+        "  {:.1}% of {:.0} MiB budget",
+        100. * peak as f64 / preset.tuning().texture_budget as f64,
+        mb(preset.tuning().texture_budget)
+    );
+    h.end_phase();
+    h.idle(Duration::from_millis(5500));
+    println!("  idle textures {:.1} MB", mb(h.stats().texture_bytes));
 }
 
 /// Scrolls the active document from the top, a page at a time, waiting for each step to be

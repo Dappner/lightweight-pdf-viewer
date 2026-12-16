@@ -1291,7 +1291,7 @@ mod tests {
         tab.doc = DocState::Ready(DocLayout::new(vec![Vec2::splat(1000.0)], Default::default()));
         tab.view.zoom = 1.;
         tab.view.render_zoom = 1.25;
-        tab.view.recent_scale = Some((crate::renderer::scale_key(1.), 4.));
+        tab.view.recent_scales.push((crate::renderer::scale_key(1.), 4.));
         tab.view.render_zoom_at = 1.05;
         let mut frame = |now| {
             let raw = egui::RawInput {
