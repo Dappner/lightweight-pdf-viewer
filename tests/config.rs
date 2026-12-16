@@ -261,16 +261,36 @@ fn texture_budget_holds_with_a_single_tab() {
     assert!(peak > budget / 2, "fixture did not exercise the texture cache: {peak} bytes");
     assert!(peak <= budget, "textures reached {peak} bytes with a {budget} byte budget");
 
-    // Let the final prefetch arrive before advancing the headless clock.
+    // Straddling two pages can pin more than half the Linux Low budget in
+    // visible tiles alone. Even then, idle trimming must keep the view sharp.
     let page = h.app.stats().current_page;
-    for _ in 0..10 {
+    h.time += 6.0;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.app.stats().ready && h.app.stats().current_page == page);
+
+    // At the top of page one the visible tiles fit the half-budget target.
+    h.frame(vec![key(egui::Key::Home, Modifiers::NONE)]);
+    for _ in 0..500 {
+        if h.app.stats().current_page == 0 && h.app.stats().ready {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(2));
         h.frame(vec![]);
     }
-    h.time += 6.0;
-    h.frame(vec![]);
+    assert!(h.app.stats().ready && h.app.stats().current_page == 0);
+    assert!(h.app.stats().texture_bytes > budget / 2, "nothing to trim");
+    // A late thumbnail can restart the idle timer.
+    for _ in 0..100 {
+        h.time += 6.0;
+        h.frame(vec![]);
+        if h.app.stats().texture_bytes <= budget / 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     let idle = h.app.stats();
-    assert!(idle.ready && idle.current_page == page);
+    assert!(idle.ready && idle.current_page == 0);
     assert!(idle.texture_bytes <= budget / 2, "idle textures {} bytes", idle.texture_bytes);
     h.frame(vec![]);
     assert!(h.app.stats().ready, "idle trim evicted visible tiles");

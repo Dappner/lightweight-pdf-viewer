@@ -147,17 +147,19 @@ impl Settings {
                 });
             });
         };
+        // The viewer tracks page textures even when the OS reports no footprint.
+        let pages = status.texture_bytes as u64;
+        let page_images = page_usage(pages, status.texture_budget as u64);
         let Some(usage) = self.usage else {
-            row(ui, "Memory in use", "—".to_string(), true);
+            row(ui, "Page images", page_images, true);
             return;
         };
-        let pages = status.texture_bytes as u64;
         let graphics = usage.graphics.saturating_sub(pages);
         let windows = status.window_buffers;
         let rest = usage.footprint.saturating_sub(windows + pages + graphics + usage.heap);
         row(ui, "Memory in use", mb(usage.footprint), true);
         row(ui, "Window buffers", mb(windows), false);
-        row(ui, "Page images", page_usage(pages, status.texture_budget as u64), false);
+        row(ui, "Page images", page_images, false);
         row(ui, "Other graphics (fonts, buffers)", mb(graphics), false);
         row(ui, "Heap (parsed pages, text, …)", mb(usage.heap), false);
         row(ui, "System and other", mb(rest), false);
@@ -191,6 +193,33 @@ fn days(d: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_images_are_shown_without_a_process_footprint() {
+        use eframe::egui::{CentralPanel, Shape};
+        let status = Status {
+            config: &Config::default(),
+            launched: Memory::Low,
+            texture_bytes: 2 * MB as usize,
+            texture_budget: 8 * MB as usize,
+            window_buffers: 0,
+        };
+        let output = Context::default().run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                Settings::default().usage_rows(ui, &crate::theme::palette(false), &status);
+            });
+        });
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.contains(&"Page images"));
+        assert!(labels.contains(&"2 MB of 8 MB (25%)"));
+    }
 
     #[test]
     fn page_usage_reports_the_real_share_of_the_budget() {

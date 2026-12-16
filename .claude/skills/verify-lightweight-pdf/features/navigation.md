@@ -32,5 +32,6 @@ In Fast, warm three adjacent levels and reverse twice before three seconds
 elapse. Both returns should be sharp. Switch to Balanced and confirm only
 one previous level remains reusable. In Settings check that Page images
 shows usage against the shared budget, including the percentage. On a Mac
-with one open document window the targets are 16, 48 and 128 MiB. Compare
+with one open document window the targets are 16, 48 and 128 MiB. On Linux, check
+for 8, 24 and 128 MiB even without a process footprint reading. Compare
 clipped greyscale tiles and overlapping colour with the grey batch pixel test.
