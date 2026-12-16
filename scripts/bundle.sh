@@ -10,13 +10,15 @@ EXECUTABLE="lightweight-pdf-viewer"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
-cargo build --release
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+cargo build --release --workspace --locked
 
-APP="target/release/$NAME.app"
+RELEASE="$CARGO_TARGET_DIR/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release"
+APP="$RELEASE/$NAME.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "target/release/$EXECUTABLE" "$APP/Contents/MacOS/"
-cp assets/AppIcon.icns "$APP/Contents/Resources/"
+cp "$RELEASE/$EXECUTABLE" "$APP/Contents/MacOS/"
+cp LICENSE assets/AppIcon.icns "$APP/Contents/Resources/"
 
 # LSEnvironment: LaunchServices starts the app with MallocSpaceEfficient=1 already set, so
 # the default memory presets need no relaunch (see src/memory.rs).
@@ -69,6 +71,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
+plutil -lint "$APP/Contents/Info.plist"
 codesign --force --sign - "$APP"
 
 if [ "${1:-}" = "--install" ]; then
